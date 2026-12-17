@@ -1881,10 +1881,9 @@ async function confirmEndEncounter() {
     roomSyncedTracker.value = null
     await trackerSyncService.clear().catch(() => {})
 
-    // 2. Limpa os combatentes do encontro e reseta o estado tático
+    // 2. Remove o encontro encerrado e deixa a mesa sem combate ativo
     current.Combatants = []
-    await current.Save?.().catch(() => {})
-    await encounterStore.resetContinuousEncounterCombatState().catch(() => {})
+    await encounterStore.RemoveEncounterInstance(current).catch(() => {})
 
     activeTurnId.value = null
 

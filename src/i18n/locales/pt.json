@@ -2083,7 +2083,14 @@
     },
     "contextMenu": {
       "bindToken": "Vincular Ficha COMP/CON",
-      "openSheet": "Abrir Ficha (Modo Ativo)"
+      "openSheet": "Abrir Ficha (Modo Ativo)",
+      "linkToTracker": "Adicionar ao Combate",
+      "linkToTrackerAdded": "{name} adicionado ao Combate.",
+      "linkToTrackerAlreadyIn": "{name} já está no Combate.",
+      "linkToTrackerNoSheet": "Este token ainda não possui ficha vinculada. Vincule uma ficha primeiro.",
+      "linkToTrackerRequesting": "Solicitando ficha do jogador via broadcast...",
+      "linkToTrackerSheetNotFound": "Ficha do token não encontrada nesta janela.",
+      "linkToTrackerGmOnly": "Apenas o Mestre pode adicionar tokens ao Combate."
     },
     "tokenTrackers": {
       "tab": "Trackers do Token",
@@ -2394,7 +2401,7 @@
       "confirmFinishTurn": "Confirmar Fim do Turno",
       "backToChat": "Voltar ao Chat",
       "turnEndedTitle": "Fim de Turno — {name}",
-      "turnEndedDetail": "Turno encerrado. Ações e movimento renovados para a próxima ativação."
+      "turnEndedDetail": "Turno encerrado."
     },
     "actionChips": {
       "protocol": "Protocolo",
@@ -2456,7 +2463,7 @@
       "loading": "Carregando ficha do piloto…",
       "notFoundTitle": "Ficha não encontrada",
       "notFoundHint": "Esta janela não tem a ficha e a mesa não publicou uma cópia dela. Abra a ficha na janela de quem a criou, ou peça ao jogador para entrar em combate.",
-      "readOnlyBanner": "Somente leitura — visão da ficha sem edição. Nada aqui é enviado à mesa nem salvo."
+      "readOnlyBanner": "Somente leitura"
     },
     "gmOptions": {
       "exportState": "Exportar Estado do Encontro",
@@ -3086,9 +3093,9 @@
       "techAttacks": "ataques de tecnologia",
       "meleeRangedFormula": "+ BRIO vs ESQUIVA",
       "techFormula": "+ ATAQUE TEC. vs DEFESA-E",
-      "meleeRange": "Alvo dentro de <v-icon icon=\"cc:threat\" class=\"mt-n1 ml-n1\" /> <b>AMEAÇA</b> e <b>LOS</b>",
-      "rangedRange": "Alvo dentro de <v-icon icon=\"cc:range\" class=\"mt-n1 ml-n1\" /> <b>ALCANCE</b> e <b>LOS</b>",
-      "techRange": "Alvo dentro de <v-icon icon=\"cc:sensor\" class=\"mt-n1\" /> <b>SENSORES</b> e <b>LOS</b>",
+      "meleeRange": "Alvo dentro de <v-icon icon=\"cc:threat\" class=\"mt-n1 ml-n1\" /> <b> AMEAÇA</b> e <b>LOS</b>",
+      "rangedRange": "Alvo dentro de <v-icon icon=\"cc:range\" class=\"mt-n1 ml-n1\" /> <b> ALCANCE</b> e <b>LOS</b>",
+      "techRange": "Alvo dentro de <v-icon icon=\"cc:sensor\" class=\"mt-n1\" /> <b> SENSORES</b> e <b>LOS</b>",
       "aoePatterns": "Padrões de Área de Efeito",
       "line": "LINHA X",
       "lineDesc": "Afeta uma linha reta, X espaços de comprimento.",
@@ -4663,8 +4670,10 @@
     "encountersGm": "Encontros (GM)",
     "npcs": "NPCs",
     "chatAndActions": "Chat & Ações",
-    "combatTracker": "Combat Tracker",
+    "combatTracker": "Menu Combate",
     "combatTrackerSubtitle": "Iniciativa, rodadas e controle do combate na mesa",
+    "tableChat": "Chat da Mesa",
+    "tableChatSubtitle": "Abrir chat no topo do Owlbear",
     "options": "Opções",
     "actions": "Ações",
     "characterAndPilot": "Personagem & Piloto",

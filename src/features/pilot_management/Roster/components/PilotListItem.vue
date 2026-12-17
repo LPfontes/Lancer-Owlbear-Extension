@@ -120,13 +120,14 @@
               </div>
             </div>
 
-            <div class="d-flex ga-1 flex-wrap">
+            <div class="d-flex ga-2 flex-wrap w-100 mt-2 pt-2 border-t">
               <v-btn
-                size="x-small"
-                :variant="isCurrentActive ? 'flat' : 'tonal'"
+                size="small"
+                variant="elevated"
+                elevation="2"
                 :color="isCurrentActive ? 'accent' : 'primary'"
-                class="font-weight-bold rounded-0"
-                :class="{ 'text-black font-weight-bold': isCurrentActive }"
+                class="font-weight-bold text-uppercase rounded-0 flex-grow-1"
+                :class="{ 'text-black': isCurrentActive }"
                 prepend-icon="mdi-card-account-details-outline"
                 @click.stop="openActiveSheet"
               >
@@ -134,10 +135,10 @@
               </v-btn>
 
               <v-btn
-                size="x-small"
-                variant="tonal"
+                size="small"
+                variant="flat"
                 color="secondary"
-                class="font-weight-bold rounded-0"
+                class="font-weight-bold text-uppercase rounded-0 flex-grow-1"
                 prepend-icon="mdi-pencil-outline"
                 @click.stop="toPilotSheet"
               >

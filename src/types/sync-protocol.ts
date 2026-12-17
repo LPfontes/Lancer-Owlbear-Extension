@@ -1,9 +1,11 @@
 /**
- * Protocolo de Sincronização em Tempo Real via WebSocket (Go Sync Server)
+ * Protocolo de Sincronização em Tempo Real 100% nativo via Owlbear Rodeo SDK
+ * (`OBR.broadcast` + `OBR.scene.setMetadata` + `BroadcastChannel` local).
  */
 
 export type SyncMessageType =
   | 'INIT_SYNC'
+  | 'SYNC_STATE_REQUEST'
   | 'PILOT_JOIN_COMBAT'
   | 'PATCH_FIELD'
   | 'SYNC_FULL_SHEET'
@@ -65,9 +67,7 @@ export interface SheetStateEntry {
   version: number
   updatedAt: number
   /**
-   * playerId que anunciou esta ficha na sala (dono da ficha ativa). Preenchido
-   * pelo servidor Go; é por ele que o dono recebe de volta os dados da própria
-   * ficha ativa ao (re)conectar.
+   * playerId que anunciou esta ficha na sala (dono da ficha ativa).
    */
   ownerId?: string
   /**

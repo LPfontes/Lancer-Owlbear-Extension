@@ -12,6 +12,14 @@ describe('EncounterStore - Encontro Contínuo da Mesa', () => {
     store.CurrentActiveID = ''
   })
 
+  it('LoadEncounters não cria encontro ativo automaticamente quando não há nenhum salvo', async () => {
+    const store = EncounterStore()
+    await store.LoadEncounters()
+
+    expect(store.ActiveEncounters).toHaveLength(0)
+    expect(store.CurrentActiveID).toBe('')
+  })
+
   it('cria automaticamente um encontro contínuo quando não há nenhum ativo', async () => {
     const store = EncounterStore()
     expect(store.ActiveEncounters).toHaveLength(0)

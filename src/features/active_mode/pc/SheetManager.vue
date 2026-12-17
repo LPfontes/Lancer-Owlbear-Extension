@@ -305,9 +305,7 @@ import type { ILogStream } from '@/classes/components/combat/log/events'
 import logger from '@/user/logger.js'
 import { notify } from '@/util/notify.js'
 import { useI18n } from 'vue-i18n'
-import { usePilotJoinRequest } from '@/composables/usePilotJoinRequest'
 
-const { requestPilotJoin } = usePilotJoinRequest()
 const { t } = useI18n()
 const router = useRouter()
 const showImportDialog = ref(false)
@@ -380,9 +378,7 @@ const activeSheets = computed(() => {
     return archives.sort((a, b) => b.Updated - a.Updated)
 })
 
-async function launch(sheet: PilotSheet) {
-  const approved = await requestPilotJoin(sheet)
-  if (!approved) return
+function launch(sheet: PilotSheet) {
   PilotSheetStore().SetActiveSheet(sheet.ID)
   router.push(`/active-mode/pilot-runner/${sheet.ID}`)
 }
@@ -495,11 +491,8 @@ function organizeRestore(ids: string[]) {
           const json = JSON.parse(event.target?.result as string)
           const sheet = PilotSheet.Deserialize(json)
           PilotSheetStore().PilotSheets.push(sheet)
-          const approved = await requestPilotJoin(sheet)
-          if (approved) {
-            PilotSheetStore().SetActiveSheet(sheet.ID)
-            router.push(`pilot-runner/${sheet.ID}`)
-          }
+          PilotSheetStore().SetActiveSheet(sheet.ID)
+          router.push(`pilot-runner/${sheet.ID}`)
         } catch (error) {
           logger.error('Failed to import sheet:', error)
           notify({ type: 'error', text: t('active.tooltips.failedToImportSheetPleaseEnsure') })

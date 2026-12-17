@@ -69,8 +69,8 @@ describe('obrBridge tracker publication', () => {
     }
   })
 
-  it('limpa o tracker também no servidor quando o combate termina', async () => {
-    const clear = vi.spyOn(tableSyncSocket, 'sendTrackerClear').mockImplementation(() => {})
+  it('limpa o tracker também na sincronização da sala quando o combate termina', async () => {
+    const clear = vi.spyOn(tableSyncSocket, 'sendEndEncounter').mockImplementation(() => {})
 
     try {
       await obrBridge.sendTrackerSyncClear()

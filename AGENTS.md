@@ -30,14 +30,24 @@ npm run test:run       # Vitest single-run (dois projetos: domain e component)
 4. **Geometria da janela da ficha** — `src/services/obrLayout.ts` é a **fonte única** de margens,
    largura/altura da janela cheia e da barra compacta. `windowManager` (posiciona/redimensiona) e
    `mainWindow` (cria/oculta/reexibe o popover) importam de lá; não recrie cópias locais.
-5. **Janela única persistente** — Todo o assistente (fichas, NPCs, Hangar, Encontros, Chat e
-   Combat Tracker) roda no popover flutuante persistente `com.compcon.activemode.floating`
-   (`index.html`). O Chat e Tracker residem na rota interna `/table-chat` como aba padrão de navegação,
-   sem iframes secundários nem redimensionamento dinâmico. O `launcher.html` (`OBR.action`) é
-   um lançador efêmero que apenas restaura/abre a janela flutuante e executa `OBR.action.close()`.
-6. **Sincronização WebSocket (Go)** — `src/services/tableSyncSocket.ts` mantém conexão única por aba
-   com o servidor de sincronização em Go. Não existem modos `readOnly` no socket nem canais
-   `compcon_obr_local_tabs` de IPC entre iframes da mesma janela.
+5. **Janela flutuante + Chat nativo no `OBR.action` + `background.html`** — Todo o assistente
+   completo (fichas, NPCs, Hangar, Encontros e Combat Tracker) roda no popover flutuante
+   persistente `com.compcon.activemode.floating` (`index.html`). O `launcher.html` (`OBR.action`,
+   380×580) é o **único Chat da Mesa** (com comandos `/r`, `/w gm`, `/clear` e atalhos para
+   abrir/restaurar a ficha e o tracker sem fechar o chat). O `background.html` (`background_url`
+   no `manifest.json`) roda silenciosamente para todos na sala: é o escritor único do badge de não
+   lidas (`OBR.action.setBadgeText`), pré-aquece assets e pré-carrega o iframe principal oculto
+   (`preloadMainWindowHidden`), e responde a pedidos `SHEET_REQUEST` lendo do IndexedDB via
+   `localSheetDbLookup.ts`. Os iframes sincronizam via `BroadcastChannel` local.
+6. **Sincronização 100% nativa (Owlbear SDK)** — `src/services/tableSyncSocket.ts`,
+   `src/services/tableChatTransport.ts` e `src/services/sheetRequestChannel.ts` operam
+   inteiramente via `OBR.broadcast` (com compactação de piloto, compressão gzip sem deadlock e
+   chunking de 9 kB em `obrSyncCodec.ts`) e `OBR.scene.setMetadata` (limite 25 MB, escritor único
+   = GM sob debounce). O menu de contexto exclusivo do GM (`compcon-link-to-tracker` em
+   `tokenTrackerLink.ts`) vincula tokens diretamente ao Combat Tracker (solicitando a ficha ao
+   jogador via `com.compcon.activemode.sheet_request` quando não está na janela do GM). **Não há
+   servidor WebSocket nem backend de sincronização externo** (`server/sync-server/` foi removido).
+   `OBR.room.metadata` (16 kB) não guarda fichas nem chat.
 
 > O antigo **cold storage em MongoDB Atlas** (`api/rooms/**`, `server/coldStorage.mjs`,
 > `src/services/roomColdStorage.ts`, `src/services/sheetColdSync.ts`, `src/io/apis/roomStorage.ts`)

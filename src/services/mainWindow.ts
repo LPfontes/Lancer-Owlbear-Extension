@@ -385,15 +385,50 @@ export async function toggleSheetWindow(): Promise<void> {
   }
 }
 
+const MAIN_WINDOW_IPC_CHANNEL = 'compcon_main_window_ipc'
+let mainWindowIpc: BroadcastChannel | null = null
+
+function sendMainWindowIpc(payload: { type: 'RESTORE_MAIN_WINDOW' } | { type: 'NAVIGATE'; path: string }): void {
+  if (typeof BroadcastChannel === 'undefined') return
+  try {
+    const ch = new BroadcastChannel(MAIN_WINDOW_IPC_CHANNEL)
+    ch.postMessage(payload)
+    ch.close()
+  } catch {
+    // ignore
+  }
+}
+
+function startMainWindowIpcListener(): void {
+  if (!isSheetWindowContext() || typeof BroadcastChannel === 'undefined' || mainWindowIpc) return
+  try {
+    mainWindowIpc = new BroadcastChannel(MAIN_WINDOW_IPC_CHANNEL)
+    mainWindowIpc.onmessage = (event: MessageEvent) => {
+      const msg = event.data
+      if (!msg || typeof msg !== 'object') return
+      if (msg.type === 'RESTORE_MAIN_WINDOW') {
+        void restoreSheetWindow()
+      } else if (msg.type === 'NAVIGATE' && typeof msg.path === 'string' && msg.path) {
+        if (isSheetWindowHidden()) {
+          void restoreSheetWindow()
+        }
+        window.dispatchEvent(new CustomEvent('compcon-navigate', { detail: { path: msg.path } }))
+      }
+    }
+  } catch {
+    mainWindowIpc = null
+  }
+}
+
 /**
  * Avisa a janela persistente (em outro iframe) que ela deve se reexibir.
  *
- * O CSS de ocultação é aplicado dentro da própria janela, então limpar a
- * intenção aqui não basta: precisamos que ela execute `restoreSheetWindow()`.
- * Usa o mesmo envelope do bridge, com `postMessage` para os iframes irmãos.
+ * Usa `BroadcastChannel` (mesma origem entre `background.html`, `launcher.html` e
+ * `index.html` dentro do Owlbear Rodeo) além do `postMessage` legado.
  */
 function broadcastRestoreToSheetWindow(): void {
   if (typeof window === 'undefined') return
+  sendMainWindowIpc({ type: 'RESTORE_MAIN_WINDOW' })
   const envelope = {
     obrBridgeBroadcast: true,
     payload: { type: 'RESTORE_MAIN_WINDOW', msgId: `restore_${Date.now()}` },
@@ -448,7 +483,12 @@ export async function openMainWindow(options: OpenMainWindowOptions = {}): Promi
   const needsRecreate = alreadyOpen && !inSheetWindow && heartbeatIsStale()
 
   if (alreadyOpen && !needsRecreate) {
-    if (isSheetWindowHidden()) {
+    const currentWidth = await OBR.popover
+      .getWidth(OBR_MAIN_WINDOW_POPOVER_ID)
+      .catch(() => undefined)
+    const currentlyHidden = isSheetWindowHidden() || currentWidth === 0
+
+    if (currentlyHidden) {
       if (!restoreIfHidden) {
         // Respeita a escolha do usuário de manter a ficha fora da tela.
         console.log('[MainWindow] Janela já existe e está oculta; reexibição não solicitada.')
@@ -457,8 +497,11 @@ export async function openMainWindow(options: OpenMainWindowOptions = {}): Promi
       if (inSheetWindow) {
         await restoreSheetWindow()
       } else {
-        // Estamos em outro iframe: a própria janela precisa remover a classe CSS.
+        // Estamos em outro iframe (`launcher.html`): restaura o tamanho do popover
+        // diretamente via OBR SDK e envia RESTORE_MAIN_WINDOW via BroadcastChannel
+        // para remover a classe CSS de ocultação dentro do iframe da ficha.
         safeSessionSet(SESSION_HIDDEN_KEY, 'false')
+        await applyPersistedSize()
         broadcastRestoreToSheetWindow()
       }
     }
@@ -497,6 +540,52 @@ export async function openMainWindow(options: OpenMainWindowOptions = {}): Promi
   }
 }
 
+/**
+ * Pré-carrega o iframe principal da ficha em modo OCULTO (0×0) a partir do
+ * `background.html` assim que o usuário entra na sala.
+ *
+ * Usa a posição real de `computeGeometry()` (já que `anchorPosition` só vale na
+ * criação do popover), mas nasce com `width: 0, height: 0` e `SESSION_HIDDEN_KEY = 'true'`.
+ * Assim menus de contexto, trackers de token, sync da sala e a SPA já ficam prontos
+ * em memória, e clicar em "Ficha" ou "Tracker" apenas reexibe em 0 ms.
+ */
+export async function preloadMainWindowHidden(): Promise<boolean> {
+  if (typeof window === 'undefined') return false
+  if (isSheetWindowContext()) return false
+  if (!OBR.isAvailable) return false
+  if (!(await ensureObrReady())) return false
+
+  const alreadyOpen = await isMainWindowOpen()
+  const needsRecreate = alreadyOpen && heartbeatIsStale()
+  if (alreadyOpen && !needsRecreate) {
+    return false
+  }
+
+  const { left, top } = await computeGeometry()
+  safeSessionSet(SESSION_HIDDEN_KEY, 'true')
+
+  try {
+    await OBR.popover.open({
+      id: OBR_MAIN_WINDOW_POPOVER_ID,
+      url: DEFAULT_WINDOW_URL,
+      width: 0,
+      height: 0,
+      disableClickAway: true,
+      hidePaper: true,
+      marginThreshold: 0,
+      anchorOrigin: { horizontal: 'LEFT', vertical: 'TOP' },
+      transformOrigin: { horizontal: 'LEFT', vertical: 'TOP' },
+      anchorReference: 'POSITION',
+      anchorPosition: { left: Math.round(left), top: Math.round(top) },
+    })
+    console.log('[MainWindow] Iframe principal pré-carregado oculto em segundo plano.')
+    return true
+  } catch (err) {
+    console.warn('[MainWindow] Falha ao pré-carregar iframe principal:', err)
+    return false
+  }
+}
+
 /** Alias mantido para a UI antiga: "fechar" agora significa ocultar. */
 export async function closeMainWindow(): Promise<void> {
   await hideSheetWindow()
@@ -526,18 +615,25 @@ export async function requestMainWindowNavigation(route: string): Promise<boolea
   }
 
   let delivered = false
-  try {
-    const targetName = safeSessionGet(SESSION_WINDOW_NAME_KEY)
-    if (targetName) {
-      const target = window.open('', targetName)
-      if (target && !target.closed) {
-        target.postMessage({ obrBridgeBroadcast: true, payload: { type: 'NAVIGATE', path } }, window.location.origin)
-        target.focus()
-        delivered = true
+  if (typeof BroadcastChannel !== 'undefined') {
+    sendMainWindowIpc({ type: 'NAVIGATE', path })
+    delivered = true
+  }
+
+  if (!delivered) {
+    try {
+      const targetName = safeSessionGet(SESSION_WINDOW_NAME_KEY)
+      if (targetName) {
+        const target = window.open('', targetName)
+        if (target && !target.closed) {
+          target.postMessage({ obrBridgeBroadcast: true, payload: { type: 'NAVIGATE', path } }, window.location.origin)
+          target.focus()
+          delivered = true
+        }
       }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
   }
 
   if (!delivered) {
@@ -577,8 +673,19 @@ export function initSheetWindowVisibility(): boolean {
   // Enquanto esta janela viver, ela anuncia presença: se o Owlbear a destruir,
   // os iframes irmãos percebem e recriam a ficha automaticamente.
   startHeartbeat()
+  startMainWindowIpcListener()
   try {
-    window.addEventListener('pagehide', stopHeartbeat)
+    window.addEventListener('pagehide', () => {
+      stopHeartbeat()
+      if (mainWindowIpc) {
+        try {
+          mainWindowIpc.close()
+        } catch {
+          // ignore
+        }
+        mainWindowIpc = null
+      }
+    })
   } catch {
     // ignore
   }

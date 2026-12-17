@@ -32,7 +32,7 @@ describe('TableSyncSocket', () => {
     })
 
     expect(consoleSpy).toHaveBeenCalledWith(
-      expect.stringContaining('[TableSyncSocket] Socket offline, enfileirando mensagem tipo PILOT_JOIN_COMBAT')
+      expect.stringContaining('[TableSync] Transporte offline, enfileirando mensagem tipo PILOT_JOIN_COMBAT')
     )
     consoleSpy.mockRestore()
   })

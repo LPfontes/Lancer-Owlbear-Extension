@@ -3,12 +3,19 @@ import { toRaw } from 'vue'
 import type { TableActionItem, ActionCategory, DiceRollDetail } from '@/types/table-actions'
 import { resolveActionCategory } from '@/types/table-actions'
 import { obrBridge } from '@/services/obrBridge'
+import { obrPlayerId, obrRole } from '@/services/obrRuntime'
+import { parseChatCommand } from '@/services/chatCommands'
+import {
+  TableChatTransport,
+  isChatActionVisible,
+  saveSceneChatHistory,
+} from '@/services/tableChatTransport'
 import localforage from 'localforage'
 import OBR from '@owlbear-rodeo/sdk'
 import Tag, { type ITagData } from '@/classes/Tag'
 import { CompendiumStore } from '@/features/compendium/store'
 
-const LOCAL_STORAGE_KEY = 'compcon_table_actions_history'
+const LEGACY_LOCAL_STORAGE_KEY = 'compcon_table_actions_history'
 export const tableActionsStorage = localforage.createInstance({
   name: 'COMPCON Persistent',
   storeName: 'table_actions',
@@ -16,10 +23,20 @@ export const tableActionsStorage = localforage.createInstance({
 })
 
 let memoryActionBackup: TableActionItem[] = []
+let chatTransport: TableChatTransport | null = null
+let actionOpenUnsub: (() => void) | null = null
 
-/**
- * Verifica se o LocalStorage nativo do navegador está utilizável.
- */
+function resolveStorageKey(): string {
+  try {
+    if (OBR.isAvailable && OBR.room.id) {
+      return `${LEGACY_LOCAL_STORAGE_KEY}_${OBR.room.id}`
+    }
+  } catch {
+    // ignore
+  }
+  return LEGACY_LOCAL_STORAGE_KEY
+}
+
 function localStorageWorks(): boolean {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return false
@@ -33,18 +50,20 @@ function localStorageWorks(): boolean {
   }
 }
 
-/**
- * Carrega o histórico de ações com tolerância total a falhas:
- * 1. Tenta IndexedDB via localforage
- * 2. Fallback para LocalStorage nativo
- * 3. Fallback para memória da sessão
- */
 async function loadPersistedActions(): Promise<TableActionItem[]> {
-  // 1. IndexedDB via localforage
+  const key = resolveStorageKey()
+
+  // 1. IndexedDB via localforage (escopado por sala, com fallback para chave legada)
   try {
-    const data = await tableActionsStorage.getItem<TableActionItem[]>(LOCAL_STORAGE_KEY)
+    const data = await tableActionsStorage.getItem<TableActionItem[]>(key)
     if (Array.isArray(data) && data.length > 0) {
       return data.map(toPlainAction)
+    }
+    if (key !== LEGACY_LOCAL_STORAGE_KEY) {
+      const legacy = await tableActionsStorage.getItem<TableActionItem[]>(LEGACY_LOCAL_STORAGE_KEY)
+      if (Array.isArray(legacy) && legacy.length > 0) {
+        return legacy.map(toPlainAction)
+      }
     }
   } catch (err) {
     console.warn('[TableActionStore] IndexedDB indisponível ou inacessível; acionando fallback.', err)
@@ -53,7 +72,7 @@ async function loadPersistedActions(): Promise<TableActionItem[]> {
   // 2. Fallback: LocalStorage nativo
   if (localStorageWorks()) {
     try {
-      const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY)
+      const raw = window.localStorage.getItem(key) || window.localStorage.getItem(LEGACY_LOCAL_STORAGE_KEY)
       if (raw) {
         const parsed = JSON.parse(raw)
         if (Array.isArray(parsed) && parsed.length > 0) {
@@ -69,27 +88,23 @@ async function loadPersistedActions(): Promise<TableActionItem[]> {
   return memoryActionBackup
 }
 
-/**
- * Salva o histórico de ações garantindo persistência mesmo se IndexedDB falhar.
- */
 async function savePersistedActions(actions: TableActionItem[]): Promise<void> {
+  const key = resolveStorageKey()
   const plain = actions.slice(-150).map(toPlainAction)
   memoryActionBackup = plain
 
   let persisted = false
 
-  // 1. Tenta IndexedDB via localforage
   try {
-    await tableActionsStorage.setItem(LOCAL_STORAGE_KEY, plain)
+    await tableActionsStorage.setItem(key, plain)
     persisted = true
   } catch (err) {
     console.warn('[TableActionStore] IndexedDB falhou na escrita; acionando fallback para LocalStorage.', err)
   }
 
-  // 2. Fallback: LocalStorage nativo (últimas 60 ações para caber com folga na cota de 5MB)
   if (!persisted && localStorageWorks()) {
     try {
-      window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(plain.slice(-60)))
+      window.localStorage.setItem(key, JSON.stringify(plain.slice(-60)))
       persisted = true
     } catch (err) {
       console.warn('[TableActionStore] LocalStorage também falhou na escrita:', err)
@@ -101,26 +116,28 @@ async function savePersistedActions(actions: TableActionItem[]): Promise<void> {
   }
 }
 
-/**
- * Limpa o histórico de ações em todas as camadas de armazenamento.
- */
 async function removePersistedActions(): Promise<void> {
+  const key = resolveStorageKey()
   memoryActionBackup = []
   try {
-    await tableActionsStorage.removeItem(LOCAL_STORAGE_KEY)
+    await tableActionsStorage.removeItem(key)
+    if (key !== LEGACY_LOCAL_STORAGE_KEY) {
+      await tableActionsStorage.removeItem(LEGACY_LOCAL_STORAGE_KEY)
+    }
   } catch {
     // ignore
   }
   if (localStorageWorks()) {
     try {
-      window.localStorage.removeItem(LOCAL_STORAGE_KEY)
+      window.localStorage.removeItem(key)
+      window.localStorage.removeItem(LEGACY_LOCAL_STORAGE_KEY)
     } catch {
       // ignore
     }
   }
 }
 
-let saveRoomDebounceTimer: ReturnType<typeof setTimeout> | null = null
+let saveSceneDebounceTimer: ReturnType<typeof setTimeout> | null = null
 
 function tagLabel(tag: ITagData): string {
   try {
@@ -135,11 +152,6 @@ function tagLabel(tag: ITagData): string {
   return tag.id
 }
 
-/**
- * Converte qualquer objeto de ação ou Proxy reativo do Vue em um objeto JavaScript
- * puro e serializável, garantindo que o algoritmo de Structured Clone do IndexedDB
- * (localforage) não lance DataCloneError.
- */
 function toPlainAction(action: any): TableActionItem {
   if (!action || typeof action !== 'object') {
     return {
@@ -163,11 +175,9 @@ function toPlainAction(action: any): TableActionItem {
       } catch {
         plainRoll = {
           total: Number(raw.roll.total || 0),
-          notation: typeof raw.roll.notation === 'string' ? raw.roll.notation : undefined,
-          dice: Array.isArray(raw.roll.dice) ? raw.roll.dice.map((d: any) => ({
-            result: Number(d?.result || 0),
-            sides: Number(d?.sides || 6),
-          })) : undefined,
+          formula: typeof raw.roll.formula === 'string' ? raw.roll.formula : undefined,
+          breakdown: typeof raw.roll.breakdown === 'string' ? raw.roll.breakdown : undefined,
+          isCrit: Boolean(raw.roll.isCrit),
         }
       }
     }
@@ -175,6 +185,7 @@ function toPlainAction(action: any): TableActionItem {
     return {
       id: String(raw.id || `act_${Date.now()}`),
       timestamp: Number(raw.timestamp || Date.now()),
+      senderId: typeof raw.senderId === 'string' ? raw.senderId : undefined,
       senderName: String(raw.senderName || ''),
       actorType: raw.actorType,
       category: resolveActionCategory(raw.category, raw.id),
@@ -183,6 +194,9 @@ function toPlainAction(action: any): TableActionItem {
       targetName: typeof raw.targetName === 'string' ? raw.targetName : undefined,
       roll: plainRoll,
       tags: Array.isArray(raw.tags) ? raw.tags.map((t: any) => String(t?.name || t?.title || t || '')) : undefined,
+      isWhisper: Boolean(raw.isWhisper) || undefined,
+      whisperTo: Array.isArray(raw.whisperTo) ? raw.whisperTo.map(String) : undefined,
+      whisperLabel: typeof raw.whisperLabel === 'string' ? raw.whisperLabel : undefined,
     }
   }
 }
@@ -204,8 +218,6 @@ export const useTableActionStore = defineStore('tableActions', {
   getters: {
     /**
      * Feed do chat em ordem cronológica invertida: a ação mais recente vem primeiro.
-     * O array `actions` continua armazenado em ordem crescente (é o que vai para a
-     * persistência local e para o buffer da sala); a inversão é só de exibição.
      */
     recentActions: (state): TableActionItem[] => {
       return state.actions
@@ -220,6 +232,8 @@ export const useTableActionStore = defineStore('tableActions', {
       if (this.filterCategory && this.filterCategory !== 'all') {
         if (this.filterCategory === 'roll') {
           list = list.filter(item => item.category === 'roll' || item.category === 'damage')
+        } else if (this.filterCategory === 'whisper') {
+          list = list.filter(item => Boolean(item.isWhisper))
         } else {
           list = list.filter(item => item.category === this.filterCategory)
         }
@@ -257,7 +271,7 @@ export const useTableActionStore = defineStore('tableActions', {
       if (this.hasInitialized) return
       this.hasInitialized = true
 
-      // 1. Carrega histórico persistente com salvaguarda multi-camada (IndexedDB -> LocalStorage -> Memória)
+      // 1. Carrega histórico local (escopado por sala no IndexedDB)
       try {
         const local = await loadPersistedActions()
         if (Array.isArray(local) && local.length > 0) {
@@ -267,27 +281,53 @@ export const useTableActionStore = defineStore('tableActions', {
         console.warn('[TableActionStore] Erro ao carregar histórico local:', e)
       }
 
-      // 2. Busca o buffer recente gravado na sala Owlbear
-      const fetchRoomActions = async () => {
+      // 2. Inicia transporte 100% nativo do Owlbear (OBR.broadcast + BroadcastChannel local + cena)
+      if (!chatTransport) {
+        chatTransport = new TableChatTransport({
+          onAction: (action) => this.receiveIncomingAction(action),
+          onSyncBatch: (batch) => this.mergeActions(batch),
+          onClear: () => {
+            this.actions = []
+            this.unreadCount = 0
+            void removePersistedActions()
+          },
+          getLocalActions: () => this.actions,
+          getRole: () => (obrRole.value === 'GM' ? 'GM' : 'PLAYER'),
+          getPlayerId: () => obrPlayerId.value || '',
+        })
+      }
+
+      const startTransport = async () => {
+        chatTransport?.start()
         try {
-          const roomActions = await obrBridge.getRoomTableActions()
-          if (Array.isArray(roomActions) && roomActions.length > 0) {
-            this.mergeActions(roomActions)
-          }
+          await chatTransport?.hydrateFromScene()
+          await chatTransport?.requestCatchUp()
         } catch (e) {
-          console.warn('[TableActionStore] Erro ao carregar ações da sala Owlbear:', e)
+          console.warn('[TableActionStore] Erro ao sincronizar histórico da mesa:', e)
+        }
+
+        if (OBR.isAvailable && !actionOpenUnsub) {
+          try {
+            actionOpenUnsub = OBR.action.onOpenChange((isOpen) => {
+              if (isOpen) {
+                this.markAsRead()
+              }
+            })
+          } catch {
+            // ignore
+          }
         }
       }
 
       if (OBR.isAvailable && !obrBridge.getIsReady()) {
         OBR.onReady(() => {
-          void fetchRoomActions()
+          void startTransport()
         })
       } else {
-        void fetchRoomActions()
+        void startTransport()
       }
 
-      // 3. Listener para ações recebidas via broadcast em tempo real
+      // 3. Compatibilidade com eventos legados disparados pelo obrBridge
       window.addEventListener('compcon-table-action', (event: Event) => {
         const customEvt = event as CustomEvent<TableActionItem>
         if (customEvt.detail && customEvt.detail.id) {
@@ -295,7 +335,6 @@ export const useTableActionStore = defineStore('tableActions', {
         }
       })
 
-      // 4. Listener para sincronização de metadata da sala
       window.addEventListener('compcon-table-actions-synced', (event: Event) => {
         const customEvt = event as CustomEvent<TableActionItem[]>
         if (Array.isArray(customEvt.detail)) {
@@ -303,7 +342,6 @@ export const useTableActionStore = defineStore('tableActions', {
         }
       })
 
-      // 5. Listener para rolagens de combate compartilhadas (converte em TableAction se ainda não estiver presente)
       window.addEventListener('compcon-combat-roll', (event: Event) => {
         const customEvt = event as CustomEvent<any>
         const d = customEvt.detail
@@ -322,9 +360,13 @@ export const useTableActionStore = defineStore('tableActions', {
       })
     },
 
+    markAsRead() {
+      this.unreadCount = 0
+    },
+
     openDrawer() {
       this.isDrawerOpen = true
-      this.unreadCount = 0
+      this.markAsRead()
     },
 
     closeDrawer() {
@@ -334,12 +376,19 @@ export const useTableActionStore = defineStore('tableActions', {
     toggleDrawer() {
       this.isDrawerOpen = !this.isDrawerOpen
       if (this.isDrawerOpen) {
-        this.unreadCount = 0
+        this.markAsRead()
       }
     },
 
     receiveIncomingAction(action: TableActionItem) {
       if (!action || !action.id) return
+      const visible = isChatActionVisible(
+        action,
+        obrPlayerId.value || '',
+        obrRole.value === 'GM' ? 'GM' : 'PLAYER'
+      )
+      if (!visible) return
+
       const exists = this.actions.some(a => a.id === action.id)
       if (exists) return
 
@@ -349,14 +398,26 @@ export const useTableActionStore = defineStore('tableActions', {
         this.actions.shift()
       }
 
-      const isChatActive = typeof window !== 'undefined' && window.location.hash.includes('/table-chat')
-      if (!isChatActive && !this.isDrawerOpen) {
-        this.unreadCount++
-      } else {
-        this.unreadCount = 0
-      }
+      this.unreadCount++
+      void this.syncActionBadgeIfClosed()
 
       void this.persistLocal()
+      // GM (escritor único) persiste novas mensagens públicas recebidas na cena sob debounce
+      if (obrRole.value === 'GM' && !plainAction.isWhisper) {
+        this.scheduleSceneSave()
+      }
+    },
+
+    async syncActionBadgeIfClosed() {
+      if (!OBR.isAvailable) return
+      try {
+        const isOpen = await OBR.action.isOpen().catch(() => false)
+        if (isOpen) {
+          this.markAsRead()
+        }
+      } catch {
+        // ignore
+      }
     },
 
     mergeActions(incoming: TableActionItem[]) {
@@ -370,9 +431,11 @@ export const useTableActionStore = defineStore('tableActions', {
 
       const currentIds = new Set(this.actions.map(a => a.id))
       let hasNew = false
+      const playerId = obrPlayerId.value || ''
+      const role: 'GM' | 'PLAYER' = obrRole.value === 'GM' ? 'GM' : 'PLAYER'
 
       for (const item of incoming) {
-        if (item && item.id && !currentIds.has(item.id)) {
+        if (item && item.id && !currentIds.has(item.id) && isChatActionVisible(item, playerId, role)) {
           this.actions.push(toPlainAction(item))
           currentIds.add(item.id)
           hasNew = true
@@ -391,6 +454,7 @@ export const useTableActionStore = defineStore('tableActions', {
     async postAction(actionData: Omit<TableActionItem, 'id' | 'timestamp'>): Promise<TableActionItem> {
       const newAction: TableActionItem = toPlainAction({
         ...actionData,
+        senderId: actionData.senderId || obrPlayerId.value || undefined,
         id: `act_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         timestamp: Date.now(),
       })
@@ -402,32 +466,68 @@ export const useTableActionStore = defineStore('tableActions', {
 
       await this.persistLocal()
 
-      // 1. Envia instantaneamente via broadcast
-      await obrBridge.broadcastTableAction(newAction)
+      // 1. Transmite em tempo real pelo transporte dedicado do chat (OBR.broadcast + BroadcastChannel local)
+      if (chatTransport) {
+        await chatTransport.sendAction(newAction)
+      } else {
+        await obrBridge.broadcastTableAction(newAction)
+      }
 
-      // 2. Agenda a persistência do buffer na sala Owlbear com debounce
-      this.scheduleRoomSave()
+      // 2. GM (escritor único) agenda persistência compactada na cena (25 MB)
+      if (!newAction.isWhisper && obrRole.value === 'GM') {
+        this.scheduleSceneSave()
+      }
 
       return newAction
     },
 
     /**
-     * Envia uma mensagem livre de chat
+     * Envia uma mensagem livre de chat ou executa comandos `/r`, `/w gm`, `/clear`.
      */
     async postChat(text: string, senderName?: string, actorType?: 'pilot' | 'npc' | 'gm'): Promise<void> {
       const name = senderName || this.activeActorName || 'Piloto'
       const type = actorType || this.activeActorType || 'pilot'
+      const parsed = parseChatCommand(text)
+
+      if (parsed.kind === 'clear') {
+        await this.clearHistory()
+        return
+      }
+
+      if (parsed.kind === 'whisper') {
+        await this.postAction({
+          senderName: name,
+          actorType: type,
+          category: 'chat',
+          title: parsed.text,
+          isWhisper: true,
+          whisperTo: [parsed.target],
+          whisperLabel: parsed.targetLabel,
+        })
+        return
+      }
+
+      if (parsed.kind === 'roll') {
+        await this.postAction({
+          senderName: name,
+          actorType: type,
+          category: 'roll',
+          title: parsed.label || `Rolagem (${parsed.formula})`,
+          detail: parsed.roll.breakdown,
+          roll: parsed.roll,
+        })
+        return
+      }
+
+      if (!parsed.text) return
       await this.postAction({
         senderName: name,
         actorType: type,
         category: 'chat',
-        title: text,
+        title: parsed.text,
       })
     },
 
-    /**
-     * Envia um indicativo de ação do Modo Ativo (ex: Barragem, Alvejar, Estabilizar, etc.)
-     */
     async broadcastCombatAction(params: {
       actorName: string
       actionName: string
@@ -463,20 +563,33 @@ export const useTableActionStore = defineStore('tableActions', {
       }
     },
 
-    scheduleRoomSave() {
-      if (saveRoomDebounceTimer) {
-        clearTimeout(saveRoomDebounceTimer)
+    scheduleSceneSave() {
+      if (saveSceneDebounceTimer) {
+        clearTimeout(saveSceneDebounceTimer)
       }
-      saveRoomDebounceTimer = setTimeout(() => {
-        void obrBridge.saveRoomTableActions(this.actions.map(toPlainAction))
+      saveSceneDebounceTimer = setTimeout(() => {
+        saveSceneDebounceTimer = null
+        void saveSceneChatHistory(
+          this.actions.map(toPlainAction),
+          obrRole.value === 'GM' ? 'GM' : 'PLAYER'
+        )
       }, 1500)
+    },
+
+    scheduleRoomSave() {
+      this.scheduleSceneSave()
     },
 
     async clearHistory() {
       this.actions = []
-      this.unreadCount = 0
+      this.markAsRead()
       await removePersistedActions()
-      await obrBridge.saveRoomTableActions([])
+      if (obrRole.value === 'GM') {
+        await saveSceneChatHistory([], 'GM')
+        if (chatTransport) {
+          await chatTransport.sendClear()
+        }
+      }
     },
   },
 })

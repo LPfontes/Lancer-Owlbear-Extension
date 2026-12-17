@@ -64,6 +64,12 @@ export interface TableActionItem {
   roll?: DiceRollDetail
   targetName?: string
   tags?: string[]
+  /** Marca a mensagem como sussurro privado (não persistida no metadata público da cena). */
+  isWhisper?: boolean
+  /** Lista de playerIds destinatários (ou `'GM'` para sussurro ao Mestre). */
+  whisperTo?: string[]
+  /** Rótulo legível do destinatário do sussurro (ex.: `"Mestre"`). */
+  whisperLabel?: string
 }
 
 export interface BroadcastTableActionPayload {

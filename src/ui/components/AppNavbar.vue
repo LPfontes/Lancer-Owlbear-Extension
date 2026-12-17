@@ -48,25 +48,13 @@
       </div>
 
       <div class="d-flex align-center ga-1 no-drag">
-        <!-- Real-time Table Sync Status (Minimized) -->
+        <!-- Chat Nativo da Mesa (OBR.action, Minimized) -->
         <v-btn
           icon
           variant="text"
           size="x-small"
-          :color="syncStatusColor"
-          :title="syncStatusTooltip"
-          @click="reconnectSync"
-        >
-          <v-icon :icon="syncStatusIcon" size="14" :class="{ 'sync-pulsing': tableSyncStatus === 'reconnecting' || tableSyncStatus === 'connecting' }" />
-        </v-btn>
-
-        <!-- Ações da Mesa e Chat (Minimized) -->
-        <v-btn
-          icon
-          variant="text"
-          size="x-small"
-          :color="isRouteActive('/table-chat') ? 'accent' : 'grey-lighten-1'"
-          :title="`Ações da Mesa e Chat (${tableActionStore.unreadCount} novas)`"
+          color="grey-lighten-1"
+          :title="`Chat da Mesa (${tableActionStore.unreadCount} novas)`"
           @click="handleToggleChat"
         >
           <v-badge
@@ -175,20 +163,13 @@
         </v-btn>
 
         <v-btn
-          to="/table-chat"
+          to="/table-chat?tab=tracker"
           variant="text"
           :class="isRouteActive('/table-chat') ? 'nav-link-active text-accent' : 'text-grey-lighten-2'"
           class="nav-btn font-weight-bold rounded-0"
-          prepend-icon="mdi-message-text-clock-outline"
+          prepend-icon="cc:encounter"
         >
-          {{ $t('ow.chatAndActions') }}
-          <v-badge
-            v-if="tableActionStore.unreadCount > 0"
-            :content="tableActionStore.unreadCount"
-            color="accent"
-            inline
-            class="ml-1"
-          />
+          Tracker
         </v-btn>
       </div>
 
@@ -227,19 +208,6 @@
         </v-chip>
       </div>
 
-      <!-- Real-time WebSocket Sync Status Button -->
-      <v-btn
-        icon
-        variant="text"
-        :color="syncStatusColor"
-        size="small"
-        class="nav-btn rounded-0 mr-1"
-        :title="syncStatusTooltip"
-        @click="reconnectSync"
-      >
-        <v-icon :icon="syncStatusIcon" size="20" :class="{ 'sync-pulsing': tableSyncStatus === 'reconnecting' || tableSyncStatus === 'connecting' }" />
-      </v-btn>
-
       <!-- Token Status & Conditions Shortcut Button -->
       <v-btn
         icon="mdi-shield-alert-outline"
@@ -262,14 +230,14 @@
         @click="openOptions('dddice')"
       />
 
-      <!-- Table Actions & Chat Window Button -->
+      <!-- Chat Nativo da Mesa (OBR.action) -->
       <v-btn
         icon
         variant="text"
-        :color="isRouteActive('/table-chat') ? 'accent' : 'grey-lighten-2'"
+        color="grey-lighten-2"
         size="small"
         class="nav-btn rounded-0 mr-1"
-        :title="`Ações da Mesa e Chat (${tableActionStore.unreadCount} novas)`"
+        :title="`Chat da Mesa (${tableActionStore.unreadCount} novas)`"
         @click="handleToggleChat"
       >
         <v-badge
@@ -427,14 +395,23 @@
       />
 
       <v-list-item
-        to="/table-chat"
-        prepend-icon="mdi-message-text-clock-outline"
-        :title="$t('ow.chatAndActions')"
-        subtitle="Combat tracker e feed de mensagens"
+        to="/table-chat?tab=tracker"
+        prepend-icon="cc:encounter"
+        :title="$t('ow.combatTracker')"
+        :subtitle="$t('ow.combatTrackerSubtitle')"
         class="my-1 rounded-0"
         :active="isRouteActive('/table-chat')"
         color="accent"
         @click="drawer = false"
+      />
+
+      <v-list-item
+        prepend-icon="mdi-message-text-clock-outline"
+        :title="$t('ow.tableChat')"
+        :subtitle="$t('ow.tableChatSubtitle')"
+        class="my-1 rounded-0"
+        color="accent"
+        @click="drawer = false; handleToggleChat()"
       >
         <template #append v-if="tableActionStore.unreadCount > 0">
           <v-badge :content="tableActionStore.unreadCount" color="accent" inline />
@@ -531,12 +508,9 @@ import AppOptionsDialog from './AppOptionsDialog.vue'
 import { dddiceService } from '@/services/dddiceService'
 import { tokenStatusService } from '@/services/tokenStatusService'
 import { useTableActionStore } from '@/stores/tableActionStore'
-import { tableSyncSocket, tableSyncStatus } from '@/services/tableSyncSocket'
 import { reloadExtensionWindow } from '@/services/windowReload'
 import { useI18n } from 'vue-i18n'
-import { usePilotJoinRequest } from '@/composables/usePilotJoinRequest'
 
-const { requestPilotJoin } = usePilotJoinRequest()
 const { t } = useI18n()
 
 const route = useRoute()
@@ -549,49 +523,24 @@ async function openTokenStatusDialog() {
   tokenStatusService.statusDialogOpen.value = !tokenStatusService.statusDialogOpen.value
 }
 
-function handleToggleChat() {
-  if (windowManager.isMinimized.value) {
-    void windowManager.restore()
-  }
-  if (route.path === '/table-chat') {
-    if (window.history.length > 1) {
-      router.back()
+async function handleToggleChat() {
+  if (OBR.isAvailable) {
+    const isOpen = await OBR.action.isOpen().catch(() => false)
+    if (isOpen) {
+      await OBR.action.close().catch(() => {})
     } else {
-      router.push('/active-mode')
+      await OBR.action.open().catch(() => {})
+      tableActionStore.markAsRead()
     }
-  } else {
-    router.push('/table-chat')
+    return
   }
+  window.open('/launcher.html', '_blank')
 }
 
 const drawer = ref(false)
 const showImportDialog = ref(false)
 const showOptionsDialog = ref(false)
 const optionsTab = ref<'lcps' | 'language' | 'settings' | 'dddice'>('lcps')
-
-const syncStatusColor = computed(() => {
-  if (tableSyncStatus.value === 'connected') return 'success'
-  if (tableSyncStatus.value === 'reconnecting' || tableSyncStatus.value === 'connecting') return 'warning'
-  return 'grey-lighten-1'
-})
-
-const syncStatusIcon = computed(() => {
-  if (tableSyncStatus.value === 'connected') return 'mdi-access-point'
-  if (tableSyncStatus.value === 'reconnecting' || tableSyncStatus.value === 'connecting') return 'mdi-access-point-network-off'
-  return 'mdi-access-point-off'
-})
-
-const syncStatusTooltip = computed(() => {
-  if (tableSyncStatus.value === 'connected') return t('ow.wsConnected')
-  if (tableSyncStatus.value === 'reconnecting' || tableSyncStatus.value === 'connecting') return t('ow.wsReconnecting')
-  return t('ow.wsDisconnected')
-})
-
-function reconnectSync() {
-  if (tableSyncStatus.value !== 'connected') {
-    tableSyncSocket.connect()
-  }
-}
 
 function openOptions(tab: 'lcps' | 'language' | 'settings' | 'dddice' = 'lcps') {
   optionsTab.value = tab

@@ -8,7 +8,9 @@ const invoke = `${(import.meta as any).env.VITE_APP_INVOKE_URL || 'https://idu55
 
 const baseHeaders: Record<string, string> = {
   'Content-Type': 'application/json',
-  'x-api-key': (import.meta as any).env.VITE_APP_API_KEY || 'Y5DnZ4miJi30iazqn9VV73A253Db7HRxamHEQeMr',
+  ...((import.meta as any).env.VITE_APP_API_KEY
+    ? { 'x-api-key': (import.meta as any).env.VITE_APP_API_KEY }
+    : {}),
 }
 
 function buildApiUrl(endpoint: string): URL {

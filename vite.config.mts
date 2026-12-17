@@ -63,6 +63,7 @@ export default defineConfig({
       input: {
         main: fileURLToPath(new URL('./index.html', import.meta.url)),
         launcher: fileURLToPath(new URL('./launcher.html', import.meta.url)),
+        background: fileURLToPath(new URL('./background.html', import.meta.url)),
       },
     },
   },

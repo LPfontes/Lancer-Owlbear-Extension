@@ -8,6 +8,9 @@ import { SetItem } from '@/io/Storage'
 import { toRaw } from 'vue'
 import { dddiceService } from './dddiceService'
 import { tableSyncSocket, roomSyncedSheets } from './tableSyncSocket'
+import { loadSceneChatHistory, saveSceneChatHistory } from './tableChatTransport'
+import { linkTokensToCombatTracker } from './tokenTrackerLink'
+import { sheetRequestChannel } from './sheetRequestChannel'
 import { statusMarkerService } from './statusMarkerService'
 import { tokenStatusService } from './tokenStatusService'
 import {
@@ -36,9 +39,7 @@ import {
 // Chaves usadas só dentro deste módulo: nenhuma delas faz parte da API do bridge.
 // Chave de metadado de token/ficha quem precisa importa de `types/compcon-obr`.
 
-/** Histórico de ações/chat da mesa gravado na sala (lido por `tableActionStore`). */
-const COMPCON_TABLE_ACTIONS_KEY = 'com.compcon.activemode/table_actions'
-/** Canal de broadcast da sala: fichas, rolagens e recados entre janelas. */
+/** Canal de broadcast da sala: rolagens e recados entre janelas. */
 const COMPCON_BROADCAST_CHANNEL = 'com.compcon.activemode.broadcast'
 /** Ícone dos menus de contexto registrados por esta extensão. */
 const COMPCON_ICON_DATA_URI = '/icon.svg'
@@ -91,6 +92,7 @@ class OBRBridge {
     if (!OBR.isAvailable) {
       console.log('[OBRBridge] Owlbear Rodeo SDK não disponível neste ambiente.')
       void tableSyncSocket.init()
+      sheetRequestChannel.start()
       if (onReadyCallback) onReadyCallback()
       return
     }
@@ -138,9 +140,11 @@ class OBRBridge {
       void statusMarkerService.cleanupLegacyMarkers().catch(() => { })
       void tokenStatusService.reconcileAllSceneTokens().catch(() => { })
 
-      // Inicializa serviço de dados 3D compartilhados (dddice) e WebSocket
+      // Inicializa serviço de dados 3D compartilhados (dddice), sincronização nativa OBR
+      // e canal de broadcast para solicitação de ficha pelo Mestre
       dddiceService.init()
       void tableSyncSocket.init()
+      sheetRequestChannel.start()
 
       // Listener global para sincronizar marcadores de status quando fichas mudarem no COMP/CON
       if (typeof window !== 'undefined' && !this.statusChangeListenerAdded) {
@@ -323,6 +327,33 @@ class OBRBridge {
         console.warn('[OBRBridge] Aviso ao criar menu de contexto bind-token:', e)
       })
 
+      // Menu de contexto exclusivo do Mestre para vincular token ao Tracker de Combate
+      void OBR.contextMenu.create({
+        id: 'compcon-link-to-tracker',
+        icons: [
+          {
+            icon: COMPCON_ICON_DATA_URI,
+            label: i18n.global.t('active.contextMenu.linkToTracker'),
+            filter: {
+              roles: ['GM'],
+              min: 1,
+              every: [
+                {
+                  key: ['metadata', 'com.compcon.status_markers/marker'],
+                  value: undefined,
+                  operator: '==',
+                },
+              ],
+            },
+          },
+        ],
+        onClick: (context) => {
+          void linkTokensToCombatTracker(context.items, { role: this.role })
+        },
+      }).catch((e) => {
+        console.warn('[OBRBridge] Aviso ao criar menu de contexto link-to-tracker:', e)
+      })
+
       // Menu de contexto para abrir ficha do token no COMP/CON
       void OBR.contextMenu.create({
         id: 'compcon-open-sheet',
@@ -375,13 +406,6 @@ class OBRBridge {
         void tokenStatusService.reconcileAllSceneTokens()
       }
 
-      if (COMPCON_TABLE_ACTIONS_KEY in metadata) {
-        const raw = metadata[COMPCON_TABLE_ACTIONS_KEY]
-        if (Array.isArray(raw)) {
-          window.dispatchEvent(new CustomEvent('compcon-table-actions-synced', { detail: raw }))
-        }
-      }
-
       // Se houver alteração de sala dddice e auto-detect estiver ativo
       const hasDddiceChanges = Object.keys(metadata).some(k => k.toLowerCase().includes('dddice'))
       if (hasDddiceChanges && dddiceService.config.autoDetectRoom) {
@@ -392,7 +416,7 @@ class OBRBridge {
 
   /**
    * Ciclo de vida da cena: entrar numa cena nova limpa marcadores legados de status.
-   * As fichas são sincronizadas em tempo real via WebSocket Go (tableSyncSocket).
+   * As fichas e o tracker são sincronizados via transporte nativo do Owlbear SDK (`tableSyncSocket`).
    */
   private setupSceneListeners() {
     OBR.scene.onReadyChange(async (ready) => {
@@ -474,12 +498,6 @@ class OBRBridge {
         const { EncounterStore } = await import('@/stores')
         await EncounterStore().LoadEncounters()
         window.dispatchEvent(new CustomEvent('compcon-encounters-reloaded'))
-      } else if (msg.type === 'PILOT_JOIN_REQUEST') {
-        window.dispatchEvent(new CustomEvent('compcon-pilot-join-request', { detail: msg }))
-      } else if (msg.type === 'PILOT_JOIN_RESPONSE') {
-        window.dispatchEvent(new CustomEvent('compcon-pilot-join-response', { detail: msg }))
-      } else if (msg.type === 'PILOT_JOIN_CANCEL') {
-        window.dispatchEvent(new CustomEvent('compcon-pilot-join-cancel', { detail: msg }))
       } else if (msg.senderName && msg.title) {
         // Evento de rolagem de combate compartilhado
         window.dispatchEvent(new CustomEvent('compcon-combat-roll', { detail: msg }))
@@ -1960,42 +1978,26 @@ class OBRBridge {
   }
 
   /**
-   * Obtém as ações recentes persistidas na sala do Owlbear
+   * Obtém as ações recentes persistidas na cena do Owlbear (`OBR.scene.metadata`, limite 25 MB),
+   * sem consumir o orçamento global de 16 kB de `OBR.room.metadata`.
    */
   public async getRoomTableActions(): Promise<TableActionItem[]> {
     if (!this.isReady || !OBR.isAvailable) return []
-    try {
-      const metadata = await OBR.room.getMetadata()
-      const data = metadata[COMPCON_TABLE_ACTIONS_KEY] as TableActionItem[]
-      return Array.isArray(data) ? data : []
-    } catch (e) {
-      console.warn('[OBRBridge] Erro ao buscar ações da sala:', e)
-      return []
-    }
+    return loadSceneChatHistory()
   }
 
   /**
-   * Salva o buffer rotativo de ações na sala do Owlbear (máx 60 ações para manter payload leve)
+   * Salva o histórico público compactado de ações na cena do Owlbear (escritor único: GM).
+   * Sussurros privados são filtrados antes de persistir.
    */
   public async saveRoomTableActions(actions: TableActionItem[]): Promise<void> {
     if (!this.isReady || !OBR.isAvailable) return
-    const recent = actions.slice(-60)
-    try {
-      await OBR.room.setMetadata({
-        [COMPCON_TABLE_ACTIONS_KEY]: JSON.parse(JSON.stringify(recent)),
-      })
-    } catch (e) {
-      console.warn('[OBRBridge] Erro ao salvar ações na sala:', e)
-    }
+    await saveSceneChatHistory(actions, this.role)
   }
 
   /**
-   * Transmite o snapshot leve do tracker de iniciativa para os jogadores.
-   * Sem dados de ficha: só cards de iniciativa, ativações e turno atual.
-   *
-   * O transporte é o servidor de sincronização: ele entrega o snapshot em tempo real
-   * para quem já está na sala e guarda o "encontro salvo" que vai no `INIT_SYNC` de
-   * quem abrir a janela depois. O broadcast da sala NÃO carrega mais o tracker.
+   * Transmite o snapshot leve do tracker de iniciativa para os jogadores via transporte
+   * nativo do Owlbear (`OBR.broadcast` + snapshot na cena pelo GM).
    */
   public async sendTrackerSync(snapshot: SyncedTrackerSnapshot): Promise<void> {
     tableSyncSocket.sendTrackerSync(JSON.parse(JSON.stringify(snapshot)))
@@ -2003,18 +2005,13 @@ class OBRBridge {
 
   /**
    * Pede ao Mestre um snapshot atualizado do tracker (usado por quem entra depois).
-   *
-   * Continua no broadcast da sala: o protocolo do servidor de sincronização não tem
-   * um tipo de "pedido de snapshot" (o estado salvo chega no `INIT_SYNC` da conexão).
    */
   public async sendTrackerSyncRequest(): Promise<void> {
     await this.sendBroadcastMessage({ type: 'TRACKER_SYNC_REQUEST' })
   }
 
   /**
-   * Avisa os jogadores que o combate terminou e o tracker não está mais ativo.
-   * Também limpa o snapshot guardado no servidor de sincronização, senão quem entrar
-   * depois receberia o combate antigo pelo `INIT_SYNC`.
+   * Avisa os jogadores que o combate terminou e limpa o snapshot persistido na cena.
    */
   public async sendTrackerSyncClear(payload?: { encounterId?: string; reason?: string }): Promise<void> {
     tableSyncSocket.sendEndEncounter(payload)

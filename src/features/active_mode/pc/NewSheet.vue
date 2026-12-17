@@ -412,9 +412,7 @@ import { PilotGroup } from '@/features/pilot_management/store/PilotGroup'
   import { tableSyncSocket } from '@/services/tableSyncSocket'
   import { useDisplay } from 'vuetify'
 import { useI18n } from 'vue-i18n'
-import { usePilotJoinRequest } from '@/composables/usePilotJoinRequest'
 
-const { requestPilotJoin } = usePilotJoinRequest()
 const { t } = useI18n()
 const router = useRouter()
 
@@ -491,8 +489,7 @@ async function createSheet(launch) {
     if (launch) {
       const sheet = PilotSheetStore().GetSheet(PilotSheetStore().CurrentActiveID)
       if (sheet) {
-        const approved = await requestPilotJoin(sheet)
-        if (approved) router.push(`pilot-runner/${PilotSheetStore().CurrentActiveID}`)
+        router.push(`pilot-runner/${PilotSheetStore().CurrentActiveID}`)
       }
     } else {
       router.push('/pilot_management')

@@ -66,10 +66,16 @@ Os arquivos `.spec.ts` ficam ao lado do código que testam.
 | `VITE_APP_INVOKE_URL` | Base do API Gateway AWS **legado** (inerte no fork) |
 | `VITE_APP_API_KEY` | API key AWS **legada** (inerte no fork) |
 
+### Servidor (Vercel Functions — opcional)
+
+| Variável | Uso |
+|---|---|
+| `COMPCON_API_KEY` | Chave opcional do API Gateway v3 do COMP/CON usada apenas em `/api/share/[code]` |
+
 ## Deploy na Vercel
 
 1. `git push` — a Vercel detecta as funções em `api/` automaticamente.
-2. Não há banco de dados nem segredos de servidor para configurar.
+2. Configure `COMPCON_API_KEY` nas variáveis de ambiente da Vercel se quiser resolver ShareCodes v3 privados; não há banco de dados nem servidor WebSocket externo.
 
 > O projeto já usa `api/` (ex.: `api/share/[code].js`) e um `public/_redirects`.
 

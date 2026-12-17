@@ -463,7 +463,6 @@ export const EncounterStore = defineStore('encounter', {
       )
       await this.LoadActiveEncounters()
       await this.LoadArchivedEncounters()
-      await this.ensureContinuousEncounter()
     },
 
     // Local mutations update this store in place. Em arquitetura de janela única,
@@ -495,7 +494,11 @@ export const EncounterStore = defineStore('encounter', {
 
     async LoadActiveEncounterID(): Promise<void> {
       const id = await GetValue('current_active_encounter_id')
-      if (id) this.CurrentActiveID = id
+      if (id && this.ActiveEncounters.some((x: any) => (x?.ID || x?._id || x?.id) === id)) {
+        this.CurrentActiveID = id
+      } else {
+        this.CurrentActiveID = ''
+      }
     },
 
     AddFolder(payload: string): void {

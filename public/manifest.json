@@ -5,11 +5,12 @@
   "description": "COMP/CON Official LANCER RPG Digital Assistant - Owlbear Rodeo Integration",
   "author": "Luiz Paulo and LANCER Community",
   "icon": "/icon.svg",
+  "background_url": "/background.html",
   "action": {
-    "title": "COMP/CON Active Mode",
+    "title": "COMP/CON Chat & Active Mode",
     "icon": "/icon.svg",
     "popover": "/launcher.html",
-    "height": 100,
-    "width": 100
+    "height": 580,
+    "width": 380
   }
 }

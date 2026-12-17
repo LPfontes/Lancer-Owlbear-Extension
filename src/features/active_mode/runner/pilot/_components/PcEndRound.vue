@@ -324,7 +324,7 @@
         senderName: actorName,
         category: 'full_action',
         title: `Fim de Turno — ${actorName}`,
-        detail: `Turno encerrado. Ações e movimento renovados para a próxima ativação.`,
+        detail: `Turno encerrado.`,
       })
     } catch {
       // Ignora se useTableActionStore não estiver disponível

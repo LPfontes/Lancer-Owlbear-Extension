@@ -1201,7 +1201,14 @@
     },
     "contextMenu": {
       "bindToken": "Bind COMP/CON Sheet",
-      "openSheet": "Open Sheet (Active Mode)"
+      "openSheet": "Open Sheet (Active Mode)",
+      "linkToTracker": "Link to Combat Tracker",
+      "linkToTrackerAdded": "{name} added to Combat Tracker.",
+      "linkToTrackerAlreadyIn": "{name} is already in the Combat Tracker.",
+      "linkToTrackerNoSheet": "This token has no bound sheet yet. Bind a sheet first.",
+      "linkToTrackerRequesting": "Requesting player sheet via broadcast...",
+      "linkToTrackerSheetNotFound": "Token sheet not found in this window.",
+      "linkToTrackerGmOnly": "Only the GM can add tokens to the Combat Tracker."
     },
     "tokenTrackers": {
       "tab": "Token Trackers",
@@ -4731,6 +4738,8 @@
     "chatAndActions": "Chat & Actions",
     "combatTracker": "Combat Tracker",
     "combatTrackerSubtitle": "Initiative, rounds, and table combat management",
+    "tableChat": "Table Chat",
+    "tableChatSubtitle": "Open chat in the Owlbear toolbar",
     "options": "Options",
     "actions": "Actions",
     "characterAndPilot": "Character & Pilot",

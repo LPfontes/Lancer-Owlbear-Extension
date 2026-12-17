@@ -171,7 +171,6 @@
   import { useDisplay } from 'vuetify'
   import { EncounterStore, PilotSheetStore } from '@/stores'
   import { useI18n } from 'vue-i18n'
-  import { usePilotJoinRequest } from '@/composables/usePilotJoinRequest'
   import QuickReferencePanel from './runner/gm/InfoPanels/QuickReferencePanel.vue'
   const { t } = useI18n()
   const router = useRouter()
@@ -263,13 +262,9 @@
       router.push('/table-chat?tab=tracker')
     }
   }
-  const { requestPilotJoin } = usePilotJoinRequest()
-  async function loadLastLocalSheet() {
+  function loadLastLocalSheet() {
     if (lastLocalSheet.value) {
-      const approved = await requestPilotJoin(lastLocalSheet.value)
-      if (approved) {
-        router.push(`/active-mode/pilot-runner/${lastLocalSheet.value.ID}`)
-      }
+      router.push(`/active-mode/pilot-runner/${lastLocalSheet.value.ID}`)
     }
   }
 </script>

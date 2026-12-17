@@ -38,7 +38,7 @@
           {{ $t('ui.shareImport.itemShareCode') || 'ShareCode / Link' }}
         </v-tab>
         <v-tab value="json" prepend-icon="mdi-code-json">
-          JSON (Texto ou Arquivo)
+          JSON
         </v-tab>
       </v-tabs>
 

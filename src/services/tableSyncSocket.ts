@@ -1,6 +1,5 @@
 import type {
   SyncEnvelope,
-  SyncMessageType,
   PilotJoinCombatPayload,
   PatchFieldPayload,
   FullSheetPayload,
@@ -13,13 +12,58 @@ import type {
 import { ref } from 'vue'
 import OBR from '@owlbear-rodeo/sdk'
 import { obrPlayerId, obrRole } from './obrRuntime'
+import { TAB_ID } from './tabId'
 import {
   applySerializedCurrentStats,
-  isDamagePatchPath,
   patchFieldKey,
   patchFieldTarget,
 } from './sheetSyncPaths'
 import { equipmentPatchTarget, resolveEquipmentByPath } from './sheetEquipmentPaths'
+import {
+  applySafePatchToObject,
+  BroadcastChunkReassembler,
+  compactPilotForCombatSync,
+  compressJsonPayload,
+  decompressJsonPayload,
+  splitIntoBroadcastChunks,
+  stripOversizedDataUrls,
+  type BroadcastChunkPacket,
+} from './obrSyncCodec'
+
+/** Canal `OBR.broadcast` exclusivo da sincronização de fichas e tracker da mesa. */
+export const SYNC_BROADCAST_CHANNEL = 'com.compcon.activemode.sync'
+
+/** Canal `BroadcastChannel` local para sincronizar iframes irmãos no mesmo navegador (ex.: Action Chat ↔ Ficha). */
+const LOCAL_SYNC_CHANNEL_NAME = 'compcon_obr_table_sync_local'
+
+/** Chave no `OBR.scene.metadata` (limite 25 MB) onde o GM persiste o snapshot comprimido da sala. */
+export const SYNC_SCENE_METADATA_KEY = 'com.compcon.activemode/sync_state_v1'
+
+/** Intervalo de coalescência para gravação do estado na cena pelo GM. */
+const SCENE_PERSIST_DEBOUNCE_MS = 1500
+
+/** Intervalo mínimo entre respostas do GM a pedidos de `SYNC_STATE_REQUEST`. */
+const STATE_REQUEST_THROTTLE_MS = 2000
+
+/** Acima deste tamanho (bytes de JSON), o envelope trafega comprimido + fatiado no broadcast. */
+const COMPRESS_THRESHOLD_BYTES = 7_500
+
+interface SyncWirePacket {
+  __ccSyncWire: 1
+  msgId: string
+  senderTabId: string
+  kind: 'envelope' | 'chunk'
+  envelope?: SyncEnvelope
+  chunk?: BroadcastChunkPacket
+}
+
+interface PersistedSceneSyncState {
+  version: 1
+  roomId: string
+  sheets: Record<string, SheetStateEntry>
+  activeTracker: any
+  updatedAt: number
+}
 
 export const tableSyncStatus = ref<SocketConnectionStatus>('disconnected')
 export const roomSyncedSheets = ref<Record<string, SheetStateEntry>>({})
@@ -33,35 +77,42 @@ export const roomSyncedSheets = ref<Record<string, SheetStateEntry>>({})
  */
 export const roomSyncedTracker = ref<any>(null)
 
-class TableSyncSocket {
-  private ws: WebSocket | null = null
+class ObrTableSyncService {
   private status: SocketConnectionStatus = 'disconnected'
   private offlineQueue: SyncEnvelope[] = []
-  private reconnectAttempt = 0
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
-  private heartbeatInterval: ReturnType<typeof setInterval> | null = null
-  private customWsUrl: string | null = null
-  private activeRoomId: string = ''
-  private activePlayerId: string = ''
+  private activeRoomId = ''
+  private activePlayerId = ''
   private activeRole: 'GM' | 'PLAYER' = 'PLAYER'
   private lastAnnouncedPilotPayload: PilotJoinCombatPayload | null = null
   private hasSyncedRoom = false
+
+  private broadcastUnsubscribe: (() => void) | null = null
+  private sceneReadyUnsubscribe: (() => void) | null = null
+  private localChannel: BroadcastChannel | null = null
+  private processedMsgIds = new Set<string>()
+  private chunkReassembler = new BroadcastChunkReassembler()
+
+  private sendQueue: Array<{ packet: SyncWirePacket; resolve: () => void }> = []
+  private isDrainingSendQueue = false
+  private scenePersistTimer: ReturnType<typeof setTimeout> | null = null
+  private lastStateResponseAt = 0
+  private syncFallbackTimer: ReturnType<typeof setTimeout> | null = null
 
   public get Status(): SocketConnectionStatus {
     return this.status
   }
 
   /**
-   * Já recebemos o `INIT_SYNC` desta conexão? Enquanto for `false`, a sala é
-   * desconhecida: quem depende do estado dela (ex.: decidir se anuncia a ficha ativa)
-   * precisa esperar, senão anuncia por cima de um estado que ainda não chegou.
+   * Já concluímos a hidratação inicial desta sala? Enquanto for `false`, quem depende do
+   * estado dela (ex.: decidir se anuncia a ficha ativa) aguarda brevemente para não
+   * sobrescrever um estado que acabou de chegar da cena ou do GM.
    */
   public get HasSyncedRoom(): boolean {
     return this.hasSyncedRoom
   }
 
   public get IsConnected(): boolean {
-    return this.status === 'connected' && this.ws !== null && this.ws.readyState === WebSocket.OPEN
+    return this.status === 'connected'
   }
 
   private resolveFallbackPlayerId(): string {
@@ -74,17 +125,17 @@ class TableSyncSocket {
         localStorage.setItem(key, generated)
         return generated
       }
-    } catch {}
+    } catch {
+      // ignore
+    }
     return 'client_' + Math.random().toString(36).slice(2, 10)
   }
 
   /**
-   * Conecta ao servidor WebSocket da mesa. Sem `wsUrl`, usa `VITE_SYNC_SERVER_URL` ou o
-   * padrão `ws://localhost:8080/ws`.
+   * Inicializa a sincronização nativa da mesa usando exclusivamente o Owlbear Rodeo SDK
+   * (`OBR.broadcast` + `OBR.scene.metadata`) e `BroadcastChannel` entre iframes locais.
    */
-  public async init(options: { wsUrl?: string } = {}): Promise<void> {
-    if (options.wsUrl) this.customWsUrl = options.wsUrl
-
+  public async init(): Promise<void> {
     try {
       if (OBR.isAvailable) {
         this.activeRoomId = OBR.room.id || 'default_room'
@@ -106,47 +157,17 @@ class TableSyncSocket {
     this.connect()
   }
 
-  private static readonly DEFAULT_PROD_WS_URL = 'wss://lancer-owlbear.vttserver.com.br/ws'
-
-  private resolveWsUrl(): string {
-    if (this.customWsUrl) return this.customWsUrl
-
-    // 1. Variável de ambiente do Vite se especificada
-    const envUrl = import.meta.env.VITE_SYNC_SERVER_URL
-    if (envUrl) return envUrl
-
-    // 2. Se rodando localmente (dev)
-    if (typeof window !== 'undefined') {
-      const loc = window.location
-      if (loc.hostname === 'localhost' || loc.hostname === '127.0.0.1') {
-        return `ws://localhost:8080/ws`
-      }
-    }
-
-    // 3. Produção padrão hardcoded
-    return TableSyncSocket.DEFAULT_PROD_WS_URL
-  }
-
   public connect(): void {
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
-      return
-    }
+    if (this.status === 'connected') return
 
-    this.setStatus(this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting')
+    this.setStatus('connecting')
+    this.setupLocalChannel()
+    this.setupObrListeners()
+    this.setStatus('connected')
+    this.flushOfflineQueue()
 
-    const baseUrl = this.resolveWsUrl()
-    const url = new URL(baseUrl, typeof window !== 'undefined' ? window.location.href : 'http://localhost')
-    url.searchParams.set('roomId', this.activeRoomId)
-    url.searchParams.set('playerId', this.activePlayerId)
-    url.searchParams.set('role', this.activeRole)
-
-    try {
-      this.ws = new WebSocket(url.toString())
-      this.setupHandlers()
-    } catch (err) {
-      console.warn('[TableSyncSocket] Falha ao abrir WebSocket:', err)
-      this.scheduleReconnect()
-    }
+    // Hidrata a partir dos metadados da cena (se houver cena aberta) e anuncia presença
+    void this.hydrateFromSceneAndRequestCatchUp()
   }
 
   private setStatus(newStatus: SocketConnectionStatus): void {
@@ -157,95 +178,252 @@ class TableSyncSocket {
     }
   }
 
-  private setupHandlers(): void {
-    if (!this.ws) return
+  private setupLocalChannel(): void {
+    if (this.localChannel) return
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        this.localChannel = new BroadcastChannel(LOCAL_SYNC_CHANNEL_NAME)
+        this.localChannel.onmessage = (event: MessageEvent) => {
+          void this.handleWirePacket(event.data)
+        }
+      }
+    } catch {
+      this.localChannel = null
+    }
+  }
 
-    this.ws.onopen = () => {
-      console.log(`[TableSyncSocket] Conectado ao servidor de sincronização (Sala: ${this.activeRoomId}, Role: ${this.activeRole})`)
-      this.setStatus('connected')
-      this.reconnectAttempt = 0
-      this.startHeartbeat()
-      this.flushOfflineQueue()
+  private setupObrListeners(): void {
+    if (!OBR.isAvailable) return
 
-      // Se é jogador e já havia entrado em combate antes de conectar, re-anuncia
-      if (this.activeRole !== 'GM' && this.lastAnnouncedPilotPayload) {
+    if (this.broadcastUnsubscribe) {
+      this.broadcastUnsubscribe()
+      this.broadcastUnsubscribe = null
+    }
+
+    try {
+      this.broadcastUnsubscribe = OBR.broadcast.onMessage(SYNC_BROADCAST_CHANNEL, (event) => {
+        void this.handleWirePacket(event.data)
+      })
+    } catch (err) {
+      console.warn('[TableSync] Falha ao assinar OBR.broadcast:', err)
+    }
+
+    if (this.sceneReadyUnsubscribe) {
+      this.sceneReadyUnsubscribe()
+      this.sceneReadyUnsubscribe = null
+    }
+
+    try {
+      this.sceneReadyUnsubscribe = OBR.scene.onReadyChange((ready) => {
+        if (ready && this.IsConnected) {
+          void this.hydrateFromSceneMetadata()
+        }
+      })
+    } catch (err) {
+      console.warn('[TableSync] Falha ao assinar OBR.scene.onReadyChange:', err)
+    }
+  }
+
+  private async hydrateFromSceneAndRequestCatchUp(): Promise<void> {
+    if (this.syncFallbackTimer) {
+      clearTimeout(this.syncFallbackTimer)
+      this.syncFallbackTimer = null
+    }
+
+    const hydrated = await this.hydrateFromSceneMetadata()
+
+    if (this.activeRole === 'GM') {
+      this.hasSyncedRoom = true
+      this.send({
+        type: 'GM_ONLINE',
+        roomId: this.activeRoomId,
+        senderId: this.activePlayerId,
+        timestamp: Date.now(),
+      })
+    } else {
+      // Pede catch-up ao vivo ao GM (cobre cenários sem cena aberta ou deltas recentes)
+      this.send({
+        type: 'SYNC_STATE_REQUEST',
+        roomId: this.activeRoomId,
+        senderId: this.activePlayerId,
+        timestamp: Date.now(),
+      })
+
+      if (this.lastAnnouncedPilotPayload) {
         this.sendPilotJoinCombat(this.lastAnnouncedPilotPayload)
       }
+
+      if (!hydrated) {
+        // Garante que a UI não fique travada caso o GM esteja offline
+        this.syncFallbackTimer = setTimeout(() => {
+          this.syncFallbackTimer = null
+          if (!this.hasSyncedRoom) {
+            this.hasSyncedRoom = true
+            window.dispatchEvent(
+              new CustomEvent('compcon-init-sync', {
+                detail: {
+                  roomId: this.activeRoomId,
+                  sheets: roomSyncedSheets.value,
+                  activeTracker: roomSyncedTracker.value,
+                  gmConnected: false,
+                } satisfies InitSyncPayload,
+              })
+            )
+          }
+        }, 600)
+      }
+    }
+  }
+
+  /**
+   * Lê o snapshot comprimido gravado pelo GM em `OBR.scene.metadata` (limite 25 MB).
+   */
+  public async hydrateFromSceneMetadata(): Promise<boolean> {
+    if (!OBR.isAvailable) return false
+    try {
+      const ready = await OBR.scene.isReady().catch(() => false)
+      if (!ready) return false
+
+      const metadata = await OBR.scene.getMetadata()
+      const encoded = metadata?.[SYNC_SCENE_METADATA_KEY]
+      if (!encoded) return false
+
+      const state = await decompressJsonPayload<PersistedSceneSyncState>(encoded)
+      if (!state || typeof state !== 'object') return false
+
+      await this.handleEnvelope({
+        type: 'INIT_SYNC',
+        roomId: state.roomId || this.activeRoomId,
+        senderId: 'scene-metadata',
+        timestamp: state.updatedAt || Date.now(),
+        payload: {
+          roomId: state.roomId || this.activeRoomId,
+          sheets: state.sheets || {},
+          activeTracker: state.activeTracker ?? null,
+          gmConnected: this.activeRole === 'GM',
+        } satisfies InitSyncPayload,
+      })
+      return true
+    } catch (err) {
+      console.warn('[TableSync] Falha ao hidratar estado da cena:', err)
+      return false
+    }
+  }
+
+  /**
+   * Agenda gravação coalescida do estado da mesa em `OBR.scene.metadata`.
+   * Regra de escritor único: apenas o GM grava, evitando sobrescritas concorrentes.
+   */
+  private scheduleSceneStatePersist(): void {
+    if (!OBR.isAvailable || this.activeRole !== 'GM') return
+
+    if (this.scenePersistTimer) {
+      clearTimeout(this.scenePersistTimer)
     }
 
-    this.ws.onmessage = async (event: MessageEvent) => {
-      try {
-        const text = typeof event.data === 'string' ? event.data : ''
-        if (!text) return
+    this.scenePersistTimer = setTimeout(() => {
+      this.scenePersistTimer = null
+      void this.persistSceneStateNow()
+    }, SCENE_PERSIST_DEBOUNCE_MS)
+  }
 
-        // Pode vir mais de uma mensagem separada por \n
-        const lines = text.split('\n')
-        for (const line of lines) {
-          if (!line.trim()) continue
-          const envelope: SyncEnvelope = JSON.parse(line)
-          await this.handleEnvelope(envelope)
-        }
-      } catch (e) {
-        console.warn('[TableSyncSocket] Erro ao processar mensagem recebida:', e)
+  private async persistSceneStateNow(): Promise<void> {
+    if (!OBR.isAvailable || this.activeRole !== 'GM') return
+    try {
+      const ready = await OBR.scene.isReady().catch(() => false)
+      if (!ready) return
+
+      const snapshot: PersistedSceneSyncState = {
+        version: 1,
+        roomId: this.activeRoomId,
+        sheets: JSON.parse(JSON.stringify(roomSyncedSheets.value || {})),
+        activeTracker: roomSyncedTracker.value
+          ? JSON.parse(JSON.stringify(roomSyncedTracker.value))
+          : null,
+        updatedAt: Date.now(),
+      }
+      const encoded = await compressJsonPayload(snapshot)
+      await OBR.scene.setMetadata({ [SYNC_SCENE_METADATA_KEY]: encoded })
+    } catch (err) {
+      console.warn('[TableSync] Falha ao persistir estado na cena:', err)
+    }
+  }
+
+  private async handleWirePacket(raw: unknown): Promise<void> {
+    if (!raw || typeof raw !== 'object') return
+    const packet = raw as Partial<SyncWirePacket>
+    if (packet.__ccSyncWire !== 1) return
+    if (packet.senderTabId && packet.senderTabId === TAB_ID) return
+
+    if (packet.msgId) {
+      if (this.processedMsgIds.has(packet.msgId)) return
+      this.processedMsgIds.add(packet.msgId)
+      if (this.processedMsgIds.size > 400) {
+        const first = this.processedMsgIds.values().next().value
+        if (first) this.processedMsgIds.delete(first)
       }
     }
 
-    this.ws.onclose = () => {
-      this.stopHeartbeat()
-      this.setStatus('disconnected')
-      this.scheduleReconnect()
+    if (packet.kind === 'envelope' && packet.envelope) {
+      await this.handleEnvelope(packet.envelope)
+      return
     }
 
-    this.ws.onerror = (err) => {
-      console.warn('[TableSyncSocket] Erro no socket:', err)
-      // onclose será disparado em seguida pelo navegador
-    }
-  }
-
-  private scheduleReconnect(): void {
-    if (this.reconnectTimer) return
-
-    this.reconnectAttempt++
-    // Backoff exponencial com jitter aleatório (máximo 10s)
-    const baseDelay = Math.min(1000 * Math.pow(1.5, this.reconnectAttempt), 10000)
-    const jitter = Math.random() * 1000
-    const delay = baseDelay + jitter
-
-    this.setStatus('reconnecting')
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null
-      this.connect()
-    }, delay)
-  }
-
-  private startHeartbeat(): void {
-    this.stopHeartbeat()
-    this.heartbeatInterval = setInterval(() => {
-      if (this.IsConnected) {
-        this.sendRaw({
-          type: 'PING',
-          roomId: this.activeRoomId,
-          senderId: this.activePlayerId,
-          timestamp: Date.now(),
-        })
+    if (packet.kind === 'chunk' && packet.chunk) {
+      const assembled = this.chunkReassembler.push(packet.chunk)
+      if (!assembled) return
+      const envelope = await decompressJsonPayload<SyncEnvelope>(assembled)
+      if (envelope && envelope.type) {
+        await this.handleEnvelope(envelope)
       }
-    }, 45000)
-  }
-
-  private stopHeartbeat(): void {
-    if (this.heartbeatInterval) {
-      clearInterval(this.heartbeatInterval)
-      this.heartbeatInterval = null
     }
   }
 
   private async handleEnvelope(env: SyncEnvelope): Promise<void> {
     switch (env.type) {
+      case 'SYNC_STATE_REQUEST': {
+        // Apenas o GM responde ao catch-up de quem entrou tarde (com throttle)
+        if (this.activeRole !== 'GM') break
+        const now = Date.now()
+        if (now - this.lastStateResponseAt < STATE_REQUEST_THROTTLE_MS) break
+        this.lastStateResponseAt = now
+
+        this.send({
+          type: 'INIT_SYNC',
+          roomId: this.activeRoomId,
+          senderId: this.activePlayerId,
+          timestamp: now,
+          payload: {
+            roomId: this.activeRoomId,
+            sheets: JSON.parse(JSON.stringify(roomSyncedSheets.value || {})),
+            activeTracker: roomSyncedTracker.value
+              ? JSON.parse(JSON.stringify(roomSyncedTracker.value))
+              : null,
+            gmConnected: true,
+          } satisfies InitSyncPayload,
+        })
+        break
+      }
+
       case 'INIT_SYNC': {
         const payload: InitSyncPayload = env.payload
         this.hasSyncedRoom = true
+        if (this.syncFallbackTimer) {
+          clearTimeout(this.syncFallbackTimer)
+          this.syncFallbackTimer = null
+        }
+
         if (payload?.sheets) {
-          roomSyncedSheets.value = { ...payload.sheets }
+          // Mescla preservando versões locais mais novas caso já tenhamos dados mais recentes
+          const merged: Record<string, SheetStateEntry> = { ...roomSyncedSheets.value }
+          for (const [id, incoming] of Object.entries(payload.sheets)) {
+            const current = merged[id]
+            if (!current || Number(incoming.version || 0) >= Number(current.version || 0)) {
+              merged[id] = incoming
+            }
+          }
+          roomSyncedSheets.value = merged
+
           try {
             for (const sheet of Object.values(payload.sheets)) {
               if (sheet.characterType === 'pilot' && sheet.data) {
@@ -254,15 +432,15 @@ class TableSyncSocket {
                 void this.registerSyncedNpcToStore(sheet.data, sheet.characterId)
               }
             }
-          } catch (_) {}
+          } catch {
+            // ignore
+          }
         }
-        // Combate salvo na sala (`activeTracker`): é o "encontro salvo" que o Combat
-        // Tracker deve mostrar já no boot do iframe. Entra pelo MESMO evento do
-        // `TRACKER_SYNC` vivo e fica em `roomSyncedTracker` para quem montar depois.
+
         if (payload?.activeTracker) {
           roomSyncedTracker.value = payload.activeTracker
           window.dispatchEvent(new CustomEvent('compcon-tracker-sync', { detail: payload.activeTracker }))
-          
+
           if (this.activeRole === 'GM') {
             try {
               const { EncounterStore } = await import('@/stores')
@@ -272,15 +450,13 @@ class TableSyncSocket {
                 await encStore.SetActiveEncounter(adopted.ID)
               }
             } catch (err) {
-              console.warn('[TableSyncSocket] Falha ao adotar activeTracker no INIT_SYNC:', err)
+              console.warn('[TableSync] Falha ao adotar activeTracker no INIT_SYNC:', err)
             }
           }
         }
 
         window.dispatchEvent(new CustomEvent('compcon-init-sync', { detail: payload }))
 
-        // Se o GM acabou de se conectar/reconectar, executa a reconciliação (Salvaguarda
-        // Camada 2).
         if (this.activeRole === 'GM' && payload?.sheets) {
           await this.reconcileGmSheets(payload.sheets)
         }
@@ -289,7 +465,6 @@ class TableSyncSocket {
 
       case 'PILOT_JOIN_COMBAT': {
         const payload: PilotJoinCombatPayload = env.payload
-        console.log(`[TableSyncSocket][RECEBIDO] ⬅ PILOT_JOIN_COMBAT recebido da sala para piloto "${payload?.pilotId}" (Mech: "${payload?.activeMechId || 'nenhum'}")`)
         if (payload?.pilotId && payload?.pilotData) {
           roomSyncedSheets.value = {
             ...roomSyncedSheets.value,
@@ -300,18 +475,15 @@ class TableSyncSocket {
               inCombat: true,
               version: payload.version || 1,
               updatedAt: Date.now(),
+              ownerId: env.senderId,
+              sheetId: payload.sheetId,
             },
           }
           void this.registerSyncedPilotToStore(payload.pilotData, payload.pilotId)
+          this.scheduleSceneStatePersist()
         }
         window.dispatchEvent(new CustomEvent('compcon-pilot-join-combat', { detail: payload }))
 
-        // GM insere automaticamente o piloto no encontro contínuo. Vale também para a
-        // janela somente-leitura que PUBLICA o tracker (painel de chat): o encontro
-        // contínuo é a fonte da iniciativa que essa janela manda para a mesa, e sem os
-        // pilotos ela publicava um combate vazio ("Encontro Vazio" para todo mundo).
-        // Todos os iframes do mesmo navegador compartilham `active_encounters`, então
-        // reconciliar aqui é idempotente com a janela de jogo.
         if (this.activeRole === 'GM' && payload?.pilotId && payload?.pilotData) {
           const { EncounterStore } = await import('@/stores')
           await EncounterStore().reconcilePilotCombatant(payload.pilotId, payload.pilotData)
@@ -321,17 +493,24 @@ class TableSyncSocket {
 
       case 'PATCH_FIELD': {
         const payload: PatchFieldPayload = env.payload
-        console.log(`[TableSyncSocket][RECEBIDO] ⬅ PATCH_FIELD recebido da sala: ${payload?.characterType} "${payload?.characterId}": ${payload?.field} = ${payload?.value} (v${payload?.version})`)
         window.dispatchEvent(new CustomEvent('compcon-patch-field', { detail: payload }))
 
-        // A cópia da sala nesta janela acompanha a versão mesmo em somente-leitura: é ela
-        // que numera o próximo patch (uma versão atrasada faz o servidor descartar).
         const known = roomSyncedSheets.value?.[payload?.characterId]
-        if (known && Number(payload?.version) > Number(known.version)) {
+        if (known && Number(payload?.version) >= Number(known.version || 0)) {
+          const updatedData = known.data ? JSON.parse(JSON.stringify(known.data)) : known.data
+          if (updatedData && typeof updatedData === 'object') {
+            applySafePatchToObject(updatedData, payload.field, payload.value)
+          }
           roomSyncedSheets.value = {
             ...roomSyncedSheets.value,
-            [payload.characterId]: { ...known, version: payload.version, updatedAt: Date.now() },
+            [payload.characterId]: {
+              ...known,
+              data: updatedData,
+              version: payload.version,
+              updatedAt: Date.now(),
+            },
           }
+          this.scheduleSceneStatePersist()
         }
 
         await this.applyReceivedPatch(payload)
@@ -353,7 +532,6 @@ class TableSyncSocket {
 
       case 'END_ENCOUNTER': {
         const payload = env.payload as EndEncounterPayload | undefined
-        console.log('[TableSyncSocket][RECEBIDO] ⬅ END_ENCOUNTER recebido da sala', payload)
         this.lastAnnouncedPilotPayload = null
         roomSyncedTracker.value = null
 
@@ -381,8 +559,6 @@ class TableSyncSocket {
 
       case 'GM_ONLINE': {
         window.dispatchEvent(new CustomEvent('compcon-gm-online'))
-        // Salvaguarda Camada 3: Se o GM ficou online e este jogador já está em combate,
-        // re-anuncia o piloto para garantir que o GM o tenha no encontro
         if (this.activeRole !== 'GM' && this.lastAnnouncedPilotPayload) {
           this.sendPilotJoinCombat(this.lastAnnouncedPilotPayload)
         }
@@ -391,7 +567,6 @@ class TableSyncSocket {
 
       case 'SYNC_FULL_SHEET': {
         const payload: FullSheetPayload = env.payload
-        console.log(`[TableSyncSocket][RECEBIDO] ⬅ SYNC_FULL_SHEET recebido da sala para ${payload?.characterType} "${payload?.characterId}" (v${payload?.version})`)
         if (payload?.characterId && payload?.data) {
           roomSyncedSheets.value = {
             ...roomSyncedSheets.value,
@@ -402,15 +577,16 @@ class TableSyncSocket {
               inCombat: roomSyncedSheets.value[payload.characterId]?.inCombat ?? false,
               version: payload.version || 1,
               updatedAt: Date.now(),
+              ownerId: env.senderId,
             },
           }
+          this.scheduleSceneStatePersist()
         }
         window.dispatchEvent(new CustomEvent('compcon-sync-full-sheet', { detail: payload }))
+
         if (payload?.characterType === 'pilot' && payload.data) {
           void this.registerSyncedPilotToStore(payload.data, payload.characterId)
 
-          // Reconcilia com o encontro ativo — só na janela de jogo: em somente-leitura
-          // (painel de chat) o encontro contínuo desta janela não deve ser sobrescrito.
           try {
             const { EncounterStore } = await import('@/stores')
             const encStore = EncounterStore()
@@ -427,12 +603,10 @@ class TableSyncSocket {
                   updated.ActiveMech.CombatController.CombatLogVersion++
                 }
                 void activeEnc.Save?.()
-              } else if (combatant) {
-                console.log(`[TableSyncSocket] Ignorando o eco da própria ficha ativa "${payload.characterId}" para não sobrescrever o estado local.`)
               }
             }
           } catch (e) {
-            console.warn('[TableSyncSocket] Falha ao atualizar encontro com SYNC_FULL_SHEET:', e)
+            console.warn('[TableSync] Falha ao atualizar encontro com SYNC_FULL_SHEET:', e)
           }
 
           window.dispatchEvent(new CustomEvent('compcon-pilot-synced', { detail: { pilotId: payload.characterId } }))
@@ -451,6 +625,8 @@ class TableSyncSocket {
           const next = { ...roomSyncedSheets.value }
           delete next[payload.characterId]
           roomSyncedSheets.value = next
+          this.scheduleSceneStatePersist()
+
           const kind = payload.characterType === 'npc' ? 'npc' : 'pilot'
           const { removeFromTableRoster } = await import('@/services/tableRoster')
           await removeFromTableRoster(kind, payload.characterId)
@@ -464,16 +640,15 @@ class TableSyncSocket {
         break
       }
 
+      case 'PING':
       case 'PONG':
-        // Heartbeat ack
         break
     }
   }
 
   /**
    * Esta janela é quem está jogando a ficha? Então a cópia local manda: ela é a origem
-   * dos deltas e do autosave, e substituí-la pela cópia da sala (que pode estar atrás,
-   * ou vir de um servidor reiniciado) era o que apagava PV/calor/estrutura no reload.
+   * dos deltas e do autosave, evitando sobrescrita de PV/calor/estrutura no reload.
    */
   private async isOwnActiveSheet(pilotId: string): Promise<boolean> {
     try {
@@ -490,12 +665,6 @@ class TableSyncSocket {
     }
   }
 
-  /**
-   * Reconcilia no GM as fichas com inCombat = true vindas do INIT_SYNC.
-   *
-   * A janela somente-leitura que publica o tracker (painel de chat) entra aqui também: é
-   * o encontro contínuo dela que alimenta a iniciativa publicada na mesa.
-   */
   private async reconcileGmSheets(sheets: Record<string, SheetStateEntry>): Promise<void> {
     try {
       const { EncounterStore } = await import('@/stores')
@@ -506,7 +675,7 @@ class TableSyncSocket {
         }
       }
     } catch (err) {
-      console.warn('[TableSyncSocket] Falha na reconciliação de fichas do GM:', err)
+      console.warn('[TableSync] Falha na reconciliação de fichas do GM:', err)
     }
   }
 
@@ -550,10 +719,6 @@ class TableSyncSocket {
     }
   }
 
-  /**
-   * Resolve o mecha alvo de um piloto a partir de um caminho `mechs.<index>.*`,
-   * caindo para `ActiveMech` quando o índice não estiver explícito ou fora de alcance.
-   */
   private resolvePilotMechForField(pilot: any, field: string): any {
     if (!pilot) return null
     const path = String(field ?? '')
@@ -566,15 +731,9 @@ class TableSyncSocket {
     return pilot.ActiveMech ?? pilot.Mechs?.[0] ?? null
   }
 
-  /**
-   * Aplica um PATCH_FIELD recebido diretamente no StatController/CombatController do combatente
-   */
   private async applyReceivedPatch(patch: PatchFieldPayload): Promise<void> {
-    // O caminho pode vir absoluto ("mechs.0.statuses") ou relativo ("statuses").
     const fieldTarget = patchFieldTarget(patch.field)
 
-    // Equipamento destruído e poder de núcleo não são stats: têm tratamento próprio
-    // (o caminho aponta para um nó do JSON, não para o StatController).
     if (equipmentPatchTarget(patch.field) !== 'other') {
       await this.applyMechFlagToTargets(patch)
       return
@@ -588,8 +747,6 @@ class TableSyncSocket {
         const { PilotStore } = await import('@/features/pilot_management/store')
         const pilot = PilotStore().getPilotByID(patch.characterId)
         if (pilot) {
-          // O caminho diz de quem é o stat: `mechs.<i>.…` é o mecha; `stats.current.…` é a
-          // ficha do PRÓPRIO piloto (desmontado) — ela não herda nada do mecha.
           const statTarget: any = isMechPath
             ? this.resolvePilotMechForField(pilot, patch.field)
             : isPilotRootStatPath
@@ -619,15 +776,18 @@ class TableSyncSocket {
             )
             void npc.Save?.()
           }
-        } catch {}
+        } catch {
+          // ignore
+        }
       }
 
-      // Se for no encontro ativo do GM ou no Runner do encontro:
       const { EncounterStore } = await import('@/stores')
       const encStore = EncounterStore()
       const activeEnc = encStore.getActiveEncounter(encStore.CurrentActiveID)
       if (activeEnc) {
-        const combatant = activeEnc.Combatants.find(c => c.id === patch.characterId || c.actor?.ID === patch.characterId)
+        const combatant = activeEnc.Combatants.find(
+          (c: any) => c.id === patch.characterId || c.actor?.ID === patch.characterId
+        )
         if (combatant?.actor) {
           const targetMech = isPilotRootStatPath
             ? null
@@ -652,7 +812,6 @@ class TableSyncSocket {
         }
       }
 
-      // Atualiza também na ficha ativa do PilotSheetStore se for o piloto atual
       try {
         const { PilotSheetStore } = await import('@/features/pilot_management/store/PilotSheetStore')
         const sheetStore = PilotSheetStore()
@@ -672,22 +831,20 @@ class TableSyncSocket {
           }
           activeSheet.Save()
         }
-      } catch {}
+      } catch {
+        // ignore
+      }
 
-      // Dispara atualização para os Token Trackers do mapa
       if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('compcon-token-trackers-changed', { detail: { sheetId: patch.characterId } }))
+        window.dispatchEvent(
+          new CustomEvent('compcon-token-trackers-changed', { detail: { sheetId: patch.characterId } })
+        )
       }
     } catch (e) {
-      console.warn('[TableSyncSocket] Erro ao aplicar patch granular:', e)
+      console.warn('[TableSync] Erro ao aplicar patch granular:', e)
     }
   }
 
-  /**
-   * Aplica um flag do mech que não é stat — equipamento destruído ou poder de núcleo —
-   * em todas as cópias do dono nesta janela (PilotStore, combatente do encontro ativo e
-   * ficha ativa), que é o mesmo conjunto que o caminho de stats já atualiza.
-   */
   private async applyMechFlagToTargets(patch: PatchFieldPayload): Promise<void> {
     const targets: any[] = []
     let activeSheet: any = null
@@ -696,7 +853,9 @@ class TableSyncSocket {
       const { PilotStore } = await import('@/features/pilot_management/store')
       const pilot = PilotStore().getPilotByID(patch.characterId)
       if (pilot) targets.push(pilot)
-    } catch {}
+    } catch {
+      // ignore
+    }
 
     try {
       const { EncounterStore } = await import('@/stores')
@@ -706,7 +865,9 @@ class TableSyncSocket {
         (c: any) => c.id === patch.characterId || c.actor?.ID === patch.characterId
       )
       if (combatant?.actor) targets.push(combatant.actor)
-    } catch {}
+    } catch {
+      // ignore
+    }
 
     try {
       const { PilotSheetStore } = await import('@/features/pilot_management/store/PilotSheetStore')
@@ -715,16 +876,16 @@ class TableSyncSocket {
         targets.push(sheet.Pilot)
         activeSheet = sheet
       }
-    } catch {}
+    } catch {
+      // ignore
+    }
 
     let applied = 0
     for (const target of targets) {
       if (this.applyMechFlag(target, patch.field, patch.value)) applied++
     }
 
-    if (applied === 0) {
-      return
-    }
+    if (applied === 0) return
 
     activeSheet?.Save()
 
@@ -735,7 +896,6 @@ class TableSyncSocket {
     }
   }
 
-  /** Aplica o flag em UM ator; devolve `false` quando o item/caminho não existe nele. */
   private applyMechFlag(actor: any, field: string, value: any): boolean {
     const target = equipmentPatchTarget(field)
     if (target === 'other' || !actor) return false
@@ -750,7 +910,6 @@ class TableSyncSocket {
       if (!resolved) return false
 
       resolved.item.Destroyed = !!value
-      // O flag não passa pelo StatController: sem isto o autosave/UI não veem a mudança.
       if (mech.CombatController) mech.CombatController.CombatLogVersion++
       return true
     }
@@ -766,7 +925,6 @@ class TableSyncSocket {
 
   private applyStatDelta(statController: any, field: string, value: any): void {
     if (!statController) return
-    // Aceita "mechs.0.stats.current.hp" (atual), "stats.current.hp" (legado) ou "hp".
     const key = patchFieldKey(field)
     if (typeof statController.setCurrentStat === 'function') {
       if (key === 'heat' || key === 'heatcap') {
@@ -779,52 +937,161 @@ class TableSyncSocket {
   }
 
   /**
-   * Tipos que uma janela somente-leitura AINDA pode enviar.
-   *
-   * O que não pode sair daqui é **ficha** (anúncio, patch, ficha completa, remoção): quem
-   * tem os controladores vivos é a janela de jogo, e um segundo escritor duplicaria saves
-   * no mesmo armazenamento.
-   *
-  /**
-   * Envia um envelope pela rede ou guarda na fila offline se desconectado
+   * Envia um envelope pelo transporte nativo (`OBR.broadcast` + `BroadcastChannel` local)
+   * ou guarda na fila offline se ainda não conectado.
    */
   public send(env: SyncEnvelope): void {
-
     if (this.IsConnected) {
-      console.log(`[TableSyncSocket][ENVIO] ➔ [${env.type}] Sala: "${env.roomId}"`, env.payload)
-      this.sendRaw(env)
+      void this.dispatchWireEnvelope(env)
     } else {
-      console.log(`[TableSyncSocket] Socket offline, enfileirando mensagem tipo ${env.type}`)
+      console.log(`[TableSync] Transporte offline, enfileirando mensagem tipo ${env.type}`)
       this.offlineQueue.push(env)
       if (this.offlineQueue.length > 500) {
-        this.offlineQueue.shift() // Evita estouro de memória
+        this.offlineQueue.shift()
       }
     }
   }
 
-  private sendRaw(env: SyncEnvelope): void {
+  private async compactWireEnvelope(env: SyncEnvelope): Promise<SyncEnvelope> {
+    let hasCompendiumFrame: ((frameId: string) => boolean) | undefined
     try {
-      this.ws?.send(JSON.stringify(env))
-    } catch (e) {
-      console.warn('[TableSyncSocket] Erro ao enviar pelo socket:', e)
-      this.offlineQueue.push(env)
+      const { getActivePinia } = await import('pinia')
+      const pinia = getActivePinia() as any
+      const comp = pinia?._s?.get?.('compendium')
+      if (comp && typeof comp.has === 'function') {
+        hasCompendiumFrame = (id: string) => Boolean(comp.has('Frames', id))
+      }
+    } catch {
+      // ignore
     }
+
+    if (env.type === 'PILOT_JOIN_COMBAT' && env.payload?.pilotData) {
+      return {
+        ...env,
+        payload: {
+          ...env.payload,
+          pilotData: compactPilotForCombatSync(env.payload.pilotData, {
+            activeMechId: env.payload.activeMechId,
+            hasCompendiumFrame,
+          }),
+        },
+      }
+    }
+
+    if (env.type === 'SYNC_FULL_SHEET' && env.payload?.characterType === 'pilot' && env.payload?.data) {
+      return {
+        ...env,
+        payload: {
+          ...env.payload,
+          data: compactPilotForCombatSync(env.payload.data, { hasCompendiumFrame }),
+        },
+      }
+    }
+
+    return stripOversizedDataUrls(env, 4_000)
+  }
+
+  private async dispatchWireEnvelope(env: SyncEnvelope): Promise<void> {
+    try {
+      const compactEnv = await this.compactWireEnvelope(env)
+      const serialized = JSON.stringify(compactEnv)
+      const msgBase = `sync_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+
+      if (serialized.length <= COMPRESS_THRESHOLD_BYTES) {
+        const packet: SyncWirePacket = {
+          __ccSyncWire: 1,
+          msgId: msgBase,
+          senderTabId: TAB_ID,
+          kind: 'envelope',
+          envelope: JSON.parse(serialized),
+        }
+        this.postLocalPacket(packet)
+        if (OBR.isAvailable) {
+          this.enqueueObrBroadcast(packet)
+        }
+        return
+      }
+
+      const compressed = await compressJsonPayload(compactEnv)
+      const chunks = splitIntoBroadcastChunks(msgBase, compressed, 9_000)
+      for (const chunk of chunks) {
+        const packet: SyncWirePacket = {
+          __ccSyncWire: 1,
+          msgId: `${msgBase}_${chunk.index}`,
+          senderTabId: TAB_ID,
+          kind: 'chunk',
+          chunk,
+        }
+        this.postLocalPacket(packet)
+        if (OBR.isAvailable) {
+          this.enqueueObrBroadcast(packet)
+        }
+      }
+    } catch (err) {
+      console.warn('[TableSync] Falha ao serializar/enviar envelope:', err)
+    }
+  }
+
+  private postLocalPacket(packet: SyncWirePacket): void {
+    if (!this.localChannel) return
+    try {
+      this.localChannel.postMessage(packet)
+    } catch {
+      // ignore
+    }
+  }
+
+  private enqueueObrBroadcast(packet: SyncWirePacket): void {
+    this.sendQueue.push({ packet, resolve: () => {} })
+    if (this.sendQueue.length > 500) {
+      this.sendQueue.shift()
+    }
+    void this.drainObrBroadcastQueue()
+  }
+
+  private async drainObrBroadcastQueue(): Promise<void> {
+    if (this.isDrainingSendQueue) return
+    this.isDrainingSendQueue = true
+
+    while (this.sendQueue.length > 0 && this.IsConnected && OBR.isAvailable) {
+      const next = this.sendQueue.shift()
+      if (!next) break
+      let attempts = 0
+      while (attempts < 3) {
+        attempts++
+        try {
+          await OBR.broadcast.sendMessage(SYNC_BROADCAST_CHANNEL, next.packet, {
+            destination: 'REMOTE',
+          })
+          break
+        } catch (err: any) {
+          const message = String(err?.message || err || '')
+          if (message.toLowerCase().includes('rate') && attempts < 3) {
+            await new Promise((r) => setTimeout(r, 400 * attempts))
+            continue
+          }
+          console.warn('[TableSync] Erro ao enviar pacote via OBR.broadcast:', err)
+          break
+        }
+      }
+      next.resolve()
+      if (this.sendQueue.length > 0) {
+        await new Promise((r) => setTimeout(r, 45))
+      }
+    }
+
+    this.isDrainingSendQueue = false
   }
 
   private flushOfflineQueue(): void {
     if (this.offlineQueue.length === 0 || !this.IsConnected) return
-    console.log(`[TableSyncSocket] Despejando ${this.offlineQueue.length} mensagens da fila offline...`)
     while (this.offlineQueue.length > 0 && this.IsConnected) {
       const env = this.offlineQueue.shift()
-      if (env) this.sendRaw(env)
+      if (env) void this.dispatchWireEnvelope(env)
     }
   }
 
-  /**
-   * Disparo ÚNICO de entrada em combate com a ficha completa serializada
-   */
   public sendPilotJoinCombat(payload: PilotJoinCombatPayload): void {
-    console.log(`[TableSyncSocket][PILOT_JOIN_COMBAT] Preparando envio de entrada em combate do piloto "${payload.pilotId}" (Mech: "${payload.activeMechId || 'nenhum'}")`)
     this.lastAnnouncedPilotPayload = payload
     if (payload?.pilotId && payload?.pilotData) {
       roomSyncedSheets.value = {
@@ -836,8 +1103,11 @@ class TableSyncSocket {
           inCombat: true,
           version: payload.version || 1,
           updatedAt: Date.now(),
+          ownerId: this.activePlayerId,
+          sheetId: payload.sheetId,
         },
       }
+      this.scheduleSceneStatePersist()
     }
     this.send({
       type: 'PILOT_JOIN_COMBAT',
@@ -848,22 +1118,29 @@ class TableSyncSocket {
     })
   }
 
-  /**
-   * Disparo de mutação de combate granular em tempo real.
-   *
-   * A versão também é anotada na cópia local da sala: sem isso esta janela continuava
-   * achando que a ficha estava numa versão antiga (ela não recebe os patches das outras
-   * janelas do MESMO jogador) e o próximo patch saía com número menor — o servidor
-   * descartava e o dano aplicado no tracker não chegava na ficha do jogador.
-   */
-  public sendPatchField(characterId: string, characterType: 'pilot' | 'npc', field: string, value: any, version: number): void {
-
+  public sendPatchField(
+    characterId: string,
+    characterType: 'pilot' | 'npc',
+    field: string,
+    value: any,
+    version: number
+  ): void {
     const known = roomSyncedSheets.value?.[characterId]
-    if (known && Number(known.version) < version) {
+    if (known && Number(known.version || 0) <= version) {
+      const updatedData = known.data ? JSON.parse(JSON.stringify(known.data)) : known.data
+      if (updatedData && typeof updatedData === 'object') {
+        applySafePatchToObject(updatedData, field, value)
+      }
       roomSyncedSheets.value = {
         ...roomSyncedSheets.value,
-        [characterId]: { ...known, version, updatedAt: Date.now() },
+        [characterId]: {
+          ...known,
+          data: updatedData,
+          version,
+          updatedAt: Date.now(),
+        },
       }
+      this.scheduleSceneStatePersist()
     }
 
     this.send({
@@ -881,26 +1158,11 @@ class TableSyncSocket {
     })
   }
 
-  /**
-   * Pede à mesa a ficha que **esta janela não tem**.
-   *
-   * A sala já espelha as fichas em `roomSyncedSheets` (`INIT_SYNC` + os anúncios), então
-   * a resposta não depende de uma nova ida ao servidor: resolve a cópia da sala e a
-   * materializa nos stores locais (`pilots`/`npcs` + PilotStore/NpcStore), exatamente
-   * como a chegada de um `SYNC_FULL_SHEET`.
-   *
-   * O `id` pode ser o do piloto/NPC (chave da sala), o do `sheetId` anunciado no
-   * `PILOT_JOIN_COMBAT` ou o id de dentro do próprio dado. Devolve `null` quando a sala
-   * não conhece essa ficha.
-   */
   public async requestSheet(id: string): Promise<any | null> {
     const found = this.findRoomSheet(id)
     if (!found) {
-      console.warn(`[TableSyncSocket] Ficha "${id}" não está na sala; nada a solicitar.`)
       return null
     }
-
-    console.log(`[TableSyncSocket] Ficha "${id}" solicitada à mesa: recebida a cópia de "${found.characterId}".`)
 
     if (found.characterType === 'npc') {
       await this.registerSyncedNpcToStore(found.data, found.characterId)
@@ -911,7 +1173,6 @@ class TableSyncSocket {
     return found.data
   }
 
-  /** Procura a ficha na cópia da sala por id do personagem, do `sheetId` ou do dado. */
   private findRoomSheet(
     id: string
   ): { characterId: string; characterType: 'pilot' | 'npc'; data: any } | null {
@@ -924,8 +1185,6 @@ class TableSyncSocket {
       if (sheet.sheetId && sheet.sheetId === id) return true
       const data: any = sheet.data
       if (data.id === id || data.ID === id) return true
-      // Último recurso: quem pediu passou o piloto de ORIGEM (`PilotInstance.OriginId`) em
-      // vez da ficha viva — o dado da sala guarda esse vínculo.
       return !!data.originId && data.originId === id
     }
 
@@ -941,10 +1200,9 @@ class TableSyncSocket {
     return null
   }
 
-  /**
-   * Envia atualização de snapshot do tracker de iniciativa
-   */
   public sendTrackerSync(snapshot: any): void {
+    roomSyncedTracker.value = snapshot ?? null
+    this.scheduleSceneStatePersist()
     this.send({
       type: 'TRACKER_SYNC',
       roomId: this.activeRoomId,
@@ -954,12 +1212,10 @@ class TableSyncSocket {
     })
   }
 
-  /**
-   * Envia comando de limpeza de iniciativa
-   */
   public sendTrackerClear(): void {
     this.lastAnnouncedPilotPayload = null
     roomSyncedTracker.value = null
+    this.scheduleSceneStatePersist()
     this.send({
       type: 'TRACKER_CLEAR',
       roomId: this.activeRoomId,
@@ -969,11 +1225,7 @@ class TableSyncSocket {
     window.dispatchEvent(new CustomEvent('compcon-tracker-clear'))
   }
 
-  /**
-   * Envia comando para encerrar o encontro e limpar a lista de iniciativa na sala
-   */
   public sendEndEncounter(payload?: EndEncounterPayload): void {
-    console.log('[TableSyncSocket][ENVIO] ➔ [END_ENCOUNTER] Encerrando encontro e limpando iniciativa', payload)
     this.lastAnnouncedPilotPayload = null
     roomSyncedTracker.value = null
 
@@ -988,6 +1240,7 @@ class TableSyncSocket {
       }
     }
     roomSyncedSheets.value = nextSheets
+    this.scheduleSceneStatePersist()
 
     this.send({
       type: 'END_ENCOUNTER',
@@ -1001,37 +1254,6 @@ class TableSyncSocket {
     window.dispatchEvent(new CustomEvent('compcon-end-encounter', { detail: payload }))
   }
 
-  /**
-   * Envia requisição HTTP REST para encerrar o encontro e limpar iniciativa
-   */
-  public async postEndEncounterHttp(payload?: EndEncounterPayload): Promise<boolean> {
-    const httpBase = this.customWsUrl
-      ? this.customWsUrl.replace(/^ws(s?):/, 'http$1:').replace(/\/ws$/, '')
-      : (import.meta.env.VITE_SYNC_SERVER_URL as string)?.replace(/^ws(s?):/, 'http$1:').replace(/\/ws$/, '') ||
-        (typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
-          ? 'http://localhost:8080'
-          : 'https://lancer-owlbear.vttserver.com.br')
-    const url = `${httpBase}/api/rooms/end-encounter`
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          roomId: this.activeRoomId || 'default_room',
-          encounterId: payload?.encounterId,
-          reason: payload?.reason,
-        }),
-      })
-      return res.ok
-    } catch (e) {
-      console.warn('[TableSyncSocket] Falha ao chamar HTTP end-encounter:', e)
-      return false
-    }
-  }
-
-  /**
-   * Envia ação da mesa (rolagem 3D, chat, log)
-   */
   public sendTableAction(action: any): void {
     this.send({
       type: 'TABLE_ACTION',
@@ -1042,8 +1264,12 @@ class TableSyncSocket {
     })
   }
 
-  public sendSyncFullSheet(characterId: string, characterType: 'pilot' | 'npc', data: any, version: number = 1): void {
-    console.log(`[TableSyncSocket][SYNC_FULL_SHEET] Preparando envio de ficha completa de ${characterType} "${characterId}" (v${version})`)
+  public sendSyncFullSheet(
+    characterId: string,
+    characterType: 'pilot' | 'npc',
+    data: any,
+    version = 1
+  ): void {
     if (characterId && data) {
       roomSyncedSheets.value = {
         ...roomSyncedSheets.value,
@@ -1054,8 +1280,10 @@ class TableSyncSocket {
           inCombat: roomSyncedSheets.value[characterId]?.inCombat ?? false,
           version,
           updatedAt: Date.now(),
+          ownerId: this.activePlayerId,
         },
       }
+      this.scheduleSceneStatePersist()
     }
     this.send({
       type: 'SYNC_FULL_SHEET',
@@ -1076,6 +1304,7 @@ class TableSyncSocket {
       const next = { ...roomSyncedSheets.value }
       delete next[characterId]
       roomSyncedSheets.value = next
+      this.scheduleSceneStatePersist()
     }
     this.send({
       type: 'REMOVE_SHEET',
@@ -1097,19 +1326,16 @@ class TableSyncSocket {
       if (!data.id) data.id = pilotId
       if (!data.ID) data.ID = pilotId
 
-      // Se esta janela está jogando ativamente esta ficha, a cópia local é a fonte da
-      // verdade (origem dos deltas e autosave): não sobrescreve IndexedDB nem PilotStore.
       if (await this.isOwnActiveSheet(pilotId)) {
-        console.log(
-          `[TableSyncSocket] Ignorando sobrescrita no PilotStore/IndexedDB da própria ficha ativa "${pilotId}".`
-        )
         return
       }
 
       try {
         const { SetItem } = await import('@/io/Storage')
         await SetItem('pilots', data).catch(() => {})
-      } catch (_) {}
+      } catch {
+        // ignore
+      }
 
       let pilotStore: any = null
       try {
@@ -1118,7 +1344,9 @@ class TableSyncSocket {
           const { PilotStore } = await import('@/features/pilot_management/store')
           pilotStore = PilotStore()
         }
-      } catch (_) {}
+      } catch {
+        // ignore
+      }
 
       let pilotInstance: any = null
       try {
@@ -1128,9 +1356,6 @@ class TableSyncSocket {
           if (!pilotInstance.ActiveMech && pilotInstance.Mechs?.length > 0) {
             pilotInstance.ActiveMech = pilotInstance.Mechs[0]
           }
-          // `SetStats()` recalcula os MÁXIMOS a partir do conteúdo, mas termina em
-          // `resetCurrentStats()`: sem reaplicar o corrente, hidratar a ficha da sala
-          // zerava PV/calor/estrutura/estresse/sobreescudo (o "estado perdido" no reload).
           if (typeof pilotInstance.SetStats === 'function') {
             pilotInstance.SetStats()
           }
@@ -1139,7 +1364,7 @@ class TableSyncSocket {
           }
           applySerializedCurrentStats(pilotInstance, data)
         }
-      } catch (err) {
+      } catch {
         // Mock ou dado parcial em ambiente de teste
       }
 
@@ -1154,9 +1379,6 @@ class TableSyncSocket {
         }
       }
 
-      // A cópia local da PRÓPRIA ficha ativa não é sobrescrita pela sala: o guarda fica
-      // no handler de `SYNC_FULL_SHEET` (ver `isOwnActiveSheet`).
-
       if (typeof window !== 'undefined') {
         window.dispatchEvent(
           new CustomEvent('compcon-token-trackers-changed', {
@@ -1165,7 +1387,7 @@ class TableSyncSocket {
         )
       }
     } catch (e) {
-      console.warn('[TableSyncSocket] Erro ao registrar piloto no store:', e)
+      console.warn('[TableSync] Erro ao registrar piloto no store:', e)
     }
   }
 
@@ -1180,7 +1402,9 @@ class TableSyncSocket {
       try {
         const { SetItem } = await import('@/io/Storage')
         await SetItem('npcs', data).catch(() => {})
-      } catch (_) {}
+      } catch {
+        // ignore
+      }
 
       let npcStore: any = null
       try {
@@ -1189,7 +1413,9 @@ class TableSyncSocket {
           const { NpcStore } = await import('@/features/gm/store/npc_store')
           npcStore = NpcStore()
         }
-      } catch (_) {}
+      } catch {
+        // ignore
+      }
 
       let npcInstance: any = null
       try {
@@ -1203,7 +1429,7 @@ class TableSyncSocket {
           const { Unit } = await import('@/classes/npc/unit/Unit')
           npcInstance = Unit.Deserialize(data)
         }
-      } catch (err) {
+      } catch {
         // Mock ou dado parcial em ambiente de teste
       }
 
@@ -1226,22 +1452,41 @@ class TableSyncSocket {
         )
       }
     } catch (e) {
-      console.warn('[TableSyncSocket] Erro ao registrar NPC no store:', e)
+      console.warn('[TableSync] Erro ao registrar NPC no store:', e)
     }
   }
 
   public disconnect(): void {
-    this.stopHeartbeat()
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer)
-      this.reconnectTimer = null
+    if (this.scenePersistTimer) {
+      clearTimeout(this.scenePersistTimer)
+      this.scenePersistTimer = null
     }
-    if (this.ws) {
-      this.ws.close()
-      this.ws = null
+    if (this.syncFallbackTimer) {
+      clearTimeout(this.syncFallbackTimer)
+      this.syncFallbackTimer = null
     }
+    if (this.broadcastUnsubscribe) {
+      this.broadcastUnsubscribe()
+      this.broadcastUnsubscribe = null
+    }
+    if (this.sceneReadyUnsubscribe) {
+      this.sceneReadyUnsubscribe()
+      this.sceneReadyUnsubscribe = null
+    }
+    if (this.localChannel) {
+      try {
+        this.localChannel.close()
+      } catch {
+        // ignore
+      }
+      this.localChannel = null
+    }
+    this.sendQueue = []
+    this.isDrainingSendQueue = false
+    this.chunkReassembler.clear()
     this.setStatus('disconnected')
   }
 }
 
-export const tableSyncSocket = new TableSyncSocket()
+export const tableSyncSocket = new ObrTableSyncService()
+export const obrTableSync = tableSyncSocket

@@ -43,8 +43,8 @@ export const STATUS_DEFINITIONS: StatusDefinition[] = [
   },
   {
     id: 'slow',
-    aliases: ['slowed', 'slow', 'lentificado'],
-    label: 'Lentificado',
+    aliases: ['slowed', 'slow', 'lento', 'lentificado'],
+    label: 'Lento',
     originalName: 'Slowed',
     category: 'condition',
     color: '#F57F17', // Âmbar
@@ -69,8 +69,8 @@ export const STATUS_DEFINITIONS: StatusDefinition[] = [
   },
   {
     id: 'jammed',
-    aliases: ['jammed', 'interferido', 'congestionado'],
-    label: 'Interferido',
+    aliases: ['jammed', 'bloqueado', 'interferido', 'congestionado'],
+    label: 'Bloqueado',
     originalName: 'Jammed',
     category: 'condition',
     color: '#6A1B9A', // Roxo
@@ -80,8 +80,8 @@ export const STATUS_DEFINITIONS: StatusDefinition[] = [
   },
   {
     id: 'shredded',
-    aliases: ['shredded', 'estracalhado', 'estraçalhado', 'fragmentado'],
-    label: 'Estraçalhado',
+    aliases: ['shredded', 'dilacerado', 'estracalhado', 'estraçalhado', 'fragmentado'],
+    label: 'Dilacerado',
     originalName: 'Shredded',
     category: 'condition',
     color: '#B71C1C', // Carmim Escuro
@@ -117,8 +117,8 @@ export const STATUS_DEFINITIONS: StatusDefinition[] = [
   },
   {
     id: 'hidden',
-    aliases: ['hidden', 'oculto'],
-    label: 'Oculto',
+    aliases: ['hidden', 'escondido', 'oculto'],
+    label: 'Escondido',
     originalName: 'Hidden',
     category: 'state',
     color: '#00838F', // Ciano Profundo
@@ -141,8 +141,8 @@ export const STATUS_DEFINITIONS: StatusDefinition[] = [
   },
   {
     id: 'prone',
-    aliases: ['prone', 'caido', 'caído'],
-    label: 'Caído',
+    aliases: ['prone', 'prostrado', 'caido', 'caído'],
+    label: 'Prostrado',
     originalName: 'Prone',
     category: 'state',
     color: '#4E342E', // Marrom

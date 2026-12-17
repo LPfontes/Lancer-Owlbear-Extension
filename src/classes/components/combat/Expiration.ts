@@ -50,7 +50,8 @@ class expiration {
       }
     } else if (encounter && this.Period === 'round') {
       const currentRound = encounter.Round
-      const roundOffset = Number(str.split('_').pop() || '1')
+      const parsedOffset = Number(str.split('_').pop())
+      const roundOffset = Number.isFinite(parsedOffset) && parsedOffset > 0 ? parsedOffset : 1
       this.RoundEndNumber = currentRound + roundOffset
       text = i18n.global.t('active.expiration.endsOnRound', {
         when: i18n.global.t(`active.expiration.${this.EndsOn}`),
@@ -68,8 +69,10 @@ class expiration {
     phase: 'start' | 'end' = 'end',
     context?: { encounterEnded?: boolean }
   ): boolean {
+    if (context?.encounterEnded) return true
+
     if (this.Period === 'round') {
-      if (this.RoundEndNumber === null) return false
+      if (this.RoundEndNumber === null || !Number.isFinite(this.RoundEndNumber)) return false
       if (currentRound > this.RoundEndNumber) return true
       return currentRound === this.RoundEndNumber && (this.EndsOn === 'start' || phase === 'end')
     }

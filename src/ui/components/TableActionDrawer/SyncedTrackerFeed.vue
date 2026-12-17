@@ -11,10 +11,9 @@
         <div class="d-flex align-center ga-2 text-truncate">
           <v-chip
             size="small"
-            color="accent"
-            variant="flat"
-            class="font-weight-bold text-black px-2 rounded-0 flex-shrink-0"
-            style="height: 22px;"
+            variant="text"
+            class="font-weight-bold text-accent px-2 rounded-0 flex-shrink-0 bg-transparent"
+            style="height: 22px; background-color: transparent !important;"
           >
             {{ t('trackerSync.round') }} {{ trackerStore.round }}
           </v-chip>
@@ -33,30 +32,6 @@
         <v-icon icon="mdi-access-point" size="13" color="success" />
         <span>{{ t('trackerSync.syncedByGM') }}</span>
       </div>
-    </div>
-
-    <!-- Combate rolando sem o piloto do jogador: atalho para pedir entrada -->
-    <div
-      v-if="canRequestJoin && trackerStore.isActive"
-      class="join-strip px-3 py-2 d-flex align-center ga-2 flex-shrink-0"
-    >
-      <v-icon icon="mdi-account-arrow-right-outline" size="18" color="accent" class="flex-shrink-0" />
-      <div class="text-caption text-grey-lighten-2 flex-grow-1 text-truncate">
-        {{ t('trackerSync.joinNotInCombat') }}
-      </div>
-      <v-btn
-        id="synced-tracker-request-join-strip"
-        size="x-small"
-        height="26"
-        color="accent"
-        variant="flat"
-        class="font-weight-bold text-black rounded-0 px-2 flex-shrink-0"
-        :loading="isWaiting"
-        :disabled="!selectedSheet"
-        @click="sendJoinRequest"
-      >
-        {{ t('trackerSync.joinRequestShort') }}
-      </v-btn>
     </div>
 
     <!-- Filtro sem combatentes -->
@@ -90,76 +65,7 @@
       <div class="text-caption text-grey-lighten-2" style="max-width: 320px; margin: 0 auto;">
         {{ t('trackerSync.waitingHint') }}
       </div>
-
-      <!-- Pedido de entrada no combate (só jogador) -->
-      <div v-if="!isGM" class="join-request-box mt-5 mx-auto pa-3 text-left">
-        <template v-if="ownSheets.length">
-          <div class="text-caption text-grey-lighten-1 mb-2">
-            {{ t('trackerSync.joinRequestHint') }}
-          </div>
-
-          <v-select
-            v-if="ownSheets.length > 1"
-            id="synced-tracker-join-pilot"
-            v-model="selectedSheetId"
-            :items="sheetOptions"
-            item-title="title"
-            item-value="value"
-            :label="t('trackerSync.joinSelectPilot')"
-            variant="outlined"
-            density="compact"
-            color="accent"
-            hide-details
-            class="mb-2 rounded-0"
-          />
-          <div
-            v-else-if="selectedSheet"
-            class="d-flex align-center ga-2 mb-2 pa-2 bg-grey-darken-4 border border-grey-darken-3"
-          >
-            <v-icon icon="cc:pilot" size="20" color="accent" />
-            <div class="text-truncate">
-              <div class="text-body-2 font-weight-bold text-white text-truncate">
-                {{ sheetLabel(selectedSheet) }}
-              </div>
-              <div class="text-caption text-grey-lighten-1 text-truncate" style="font-size: 0.7rem !important;">
-                {{ selectedSheet.Pilot?.ActiveMech?.Name || t('trackerSync.joinNoMech') }}
-              </div>
-            </div>
-          </div>
-
-          <v-btn
-            id="synced-tracker-request-join"
-            block
-            color="accent"
-            variant="flat"
-            size="small"
-            class="font-weight-bold text-black rounded-0 join-btn"
-            prepend-icon="mdi-account-arrow-right-outline"
-            :loading="isWaiting"
-            :disabled="!selectedSheet || alreadyInCombat"
-            @click="sendJoinRequest"
-          >
-            {{ t('trackerSync.joinRequest') }}
-          </v-btn>
-        </template>
-
-        <div v-else class="text-caption text-grey-lighten-1 d-flex align-center ga-2">
-          <v-icon icon="mdi-information-outline" size="16" color="grey-lighten-1" />
-          <span>{{ t('trackerSync.joinNoSheet') }}</span>
-        </div>
-      </div>
     </div>
-
-    <!-- Retorno do último pedido de entrada -->
-    <v-snackbar
-      v-model="feedbackVisible"
-      :color="feedbackColor"
-      timeout="4000"
-      location="bottom"
-      class="rounded-0"
-    >
-      {{ feedbackText }}
-    </v-snackbar>
 
     <!-- Lista de cards da iniciativa -->
     <div
@@ -287,16 +193,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useTrackerSyncStore } from '@/stores/trackerSyncStore'
 import { useTableActionStore } from '@/stores/tableActionStore'
 import type { SyncedTrackerCard } from '@/types/tracker-sync'
-import { isGmClient } from '@/services/obrRuntime'
-import { roomSyncedSheets } from '@/services/tableSyncSocket'
 import { PilotSheetStore } from '@/features/pilot_management/store/PilotSheetStore'
-import { usePilotJoinRequest } from '@/composables/usePilotJoinRequest'
 
 const props = withDefaults(
   defineProps<{
@@ -310,83 +213,13 @@ const props = withDefaults(
 const { t } = useI18n()
 const trackerStore = useTrackerSyncStore()
 const sheetStore = PilotSheetStore()
-const { isWaiting, requestCombatEntry } = usePilotJoinRequest()
 
-// Reativo ao handshake do SDK (não congela o papel do primeiro render).
-const isGM = computed(() => isGmClient())
-
-// ---- Pedido de entrada no combate (jogador) ----
-
-/** Fichas do Modo Ativo desta janela que podem pedir entrada. */
+/** Fichas do Modo Ativo desta janela (usado para identificar o próprio piloto ao abrir). */
 const ownSheets = computed<any[]>(() =>
   (sheetStore.PilotSheets || []).filter(
     (s: any) => s && !s.Archived && !s.SaveController?.IsDeleted && s.Pilot?.ID
   )
 )
-
-const selectedSheetId = ref<string>('')
-
-const selectedSheet = computed<any | null>(
-  () => ownSheets.value.find((s: any) => s.ID === selectedSheetId.value) ?? null
-)
-
-function sheetLabel(sheet: any): string {
-  return sheet?.Pilot?.Callsign || sheet?.Name || sheet?.Pilot?.Name || '—'
-}
-
-const sheetOptions = computed(() =>
-  ownSheets.value.map((s: any) => ({
-    title: s.Pilot?.ActiveMech?.Name ? `${sheetLabel(s)} — ${s.Pilot.ActiveMech.Name}` : sheetLabel(s),
-    value: s.ID,
-  }))
-)
-
-// Pré-seleciona a ficha ativa (ou a primeira) e se recupera se a seleção sumir.
-watch(
-  [ownSheets, () => sheetStore.CurrentActiveID],
-  () => {
-    if (selectedSheet.value) return
-    const active = ownSheets.value.find((s: any) => s.ID === sheetStore.CurrentActiveID)
-    selectedSheetId.value = (active ?? ownSheets.value[0])?.ID ?? ''
-  },
-  { immediate: true }
-)
-
-/** O piloto escolhido já está na iniciativa publicada pela mesa? */
-const alreadyInCombat = computed(() => {
-  const pilotId = selectedSheet.value?.Pilot?.ID
-  if (!pilotId) return false
-  const id = String(pilotId).toLowerCase()
-  if (trackerStore.cards.some(card => String(card.id).toLowerCase() === id)) return true
-  return trackerStore.isActive && !!roomSyncedSheets.value?.[pilotId]?.inCombat
-})
-
-/** Mostra o atalho de pedido: só jogador, com ficha, fora da iniciativa. */
-const canRequestJoin = computed(
-  () => !isGM.value && !!selectedSheet.value && !alreadyInCombat.value
-)
-
-const feedbackVisible = ref(false)
-const feedbackText = ref('')
-const feedbackColor = ref<'success' | 'error'>('success')
-
-async function sendJoinRequest() {
-  const sheet = selectedSheet.value
-  if (!sheet || isWaiting.value) return
-
-  try {
-    const approved = await requestCombatEntry(sheet)
-    feedbackColor.value = approved ? 'success' : 'error'
-    feedbackText.value = approved
-      ? t('trackerSync.joinApproved', { name: sheetLabel(sheet) })
-      : t('trackerSync.joinDenied')
-  } catch (err) {
-    console.warn('[SyncedTrackerFeed] Falha ao pedir entrada no combate:', err)
-    feedbackColor.value = 'error'
-    feedbackText.value = t('trackerSync.joinFailed')
-  }
-  feedbackVisible.value = true
-}
 
 onMounted(() => {
   if (!sheetStore.SheetsLoaded) {

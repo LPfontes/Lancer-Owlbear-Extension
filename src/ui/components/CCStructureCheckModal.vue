@@ -336,14 +336,14 @@
   })
 
   const STATUS_NAMES_PT: Record<string, string> = {
-    impaired: 'DEBILITADO',
+    impaired: 'IMPEDIDO',
     stunned: 'ATORDOADO',
     exposed: 'EXPOSTO',
     downandout: 'FORA DE COMBATE',
     shredded: 'DILACERADO',
-    slowed: 'LENTIFICADO',
+    slowed: 'LENTO',
     immobilized: 'IMOBILIZADO',
-    lockon: 'MIRA FIXADA',
+    lockon: 'TRAVADO EM MIRA',
     jammed: 'BLOQUEADO',
   }
 

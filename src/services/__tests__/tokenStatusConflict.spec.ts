@@ -9,7 +9,7 @@ import {
 import { COMPCON_TOKEN_STATUSES_KEY } from '@/types/token-status'
 
 describe('Prevenção de Conflitos: Token × Ficha × Sala de Sincronização', () => {
-  it('T-CONFLICT-01: o efeito aplicado diretamente no token tem prioridade sobre os dados da ficha', () => {
+  it('T-CONFLICT-token-01: o efeito aplicado diretamente no token tem prioridade sobre os dados da ficha', () => {
     // 1. Ficha possui 'impaired' e 'slow'
     const sheetStatuses = ['impaired', 'slow']
 
@@ -25,7 +25,7 @@ describe('Prevenção de Conflitos: Token × Ficha × Sala de Sincronização', 
     expect(effective).not.toContain('slow')
   })
 
-  it('T-CONFLICT-02: sincronização remota da sala não apaga status marcados no token', () => {
+  it('T-CONFLICT-token-02: sincronização remota da sala não apaga status marcados no token', () => {
     // 1. Token no mapa com status direto 'shredded'
     const tokenDirectPayload = createTokenStatusPayload(['shredded'], 'GM', 'override')
 
@@ -41,7 +41,7 @@ describe('Prevenção de Conflitos: Token × Ficha × Sala de Sincronização', 
     expect(effectiveAfterRoomSync).not.toContain('dangerzone')
   })
 
-  it('T-CONFLICT-03: remoção do status direto do token restaura a visualização natural da ficha', () => {
+  it('T-CONFLICT-token-03: remoção do status direto do token restaura a visualização natural da ficha', () => {
     const sheetStatuses = ['impaired', 'softcover']
 
     // Quando o override direto é limpo (payload = null), volta a espelhar a ficha
@@ -49,7 +49,7 @@ describe('Prevenção de Conflitos: Token × Ficha × Sala de Sincronização', 
     expect(effectiveRestored).toEqual(['softcover', 'impaired'])
   })
 
-  it('T-CONFLICT-04: token avulso sem ficha funciona de forma independente', () => {
+  it('T-CONFLICT-token-04: token avulso sem ficha funciona de forma independente', () => {
     // Token não vinculado (ficha = vazia)
     const tokenDirectPayload = createTokenStatusPayload(['lockon', 'custom:Alvo Marcado'], 'Player', 'override')
 
@@ -57,7 +57,7 @@ describe('Prevenção de Conflitos: Token × Ficha × Sala de Sincronização', 
     expect(effective).toEqual(['lockon', 'custom:Alvo Marcado'])
   })
 
-  it('T-CONFLICT-05: alternar cobertura no token substitui coberturas anteriores e mantém topo', () => {
+  it('T-CONFLICT-token-05: alternar cobertura no token substitui coberturas anteriores e mantém topo', () => {
     let statuses = ['impaired', 'lockon']
 
     // Define cobertura leve

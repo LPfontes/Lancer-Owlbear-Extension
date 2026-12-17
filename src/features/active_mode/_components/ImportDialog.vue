@@ -4,7 +4,7 @@
       <v-card-title class="d-flex justify-space-between align-center text-h6 text-accent pa-4 border-b border-grey-darken-3">
         <div class="d-flex align-center ga-2">
           <v-icon icon="mdi-file-import-outline" color="accent" />
-          <span>Importar Piloto ou NPC para o Active Mode</span>
+          <span>Importar Piloto, NPC ou Encontro</span>
         </div>
         <v-btn icon="mdi-close" variant="text" size="small" @click="close" />
       </v-card-title>
@@ -12,14 +12,14 @@
       <v-card-text class="pa-4">
         <v-tabs v-model="activeTab" color="accent" grow class="mb-4">
           <v-tab value="sharecode" prepend-icon="mdi-link-variant">ShareCode</v-tab>
-          <v-tab value="json" prepend-icon="mdi-code-json">JSON (Texto ou Arquivo)</v-tab>
+          <v-tab value="json" prepend-icon="mdi-code-json">JSON</v-tab>
         </v-tabs>
 
         <v-window v-model="activeTab">
           <!-- ShareCode Tab -->
           <v-window-item value="sharecode">
             <div class="text-caption text-grey mb-3">
-              Cole abaixo o ShareCode gerado pelo COMP/CON (ex: <code>a1b2-c3d4-e5f6</code>) ou o link completo do piloto/NPC:
+              Cole abaixo o ShareCode gerado pelo COMP/CON (ex: <code>a1b2-c3d4-e5f6</code>) ou o link completo do piloto, NPC ou encontro:
             </div>
             <v-text-field
               v-model="shareCodeInput"
@@ -72,7 +72,7 @@
               rows="6"
               variant="outlined"
               density="compact"
-              placeholder='{ "callsign": "SPECTER", ... }'
+              placeholder='{ "itemType": "Encounter", ... } ou { "callsign": "SPECTER", ... }'
               clearable
               :error-messages="errorMessage"
             />
@@ -103,10 +103,14 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { PilotStore, PilotSheetStore, NpcStore } from '@/stores'
+import { PilotStore, PilotSheetStore, NpcStore, EncounterStore } from '@/stores'
 import { Pilot } from '@/classes/pilot/Pilot'
 import { Unit } from '@/classes/npc/unit/Unit'
+import { Doodad } from '@/classes/npc/doodad/Doodad'
+import { Eidolon } from '@/classes/npc/eidolon/Eidolon'
 import PilotSheet from '@/features/pilot_management/store/PilotSheet'
+import { loadEncounterFromJsonOrSharecode } from '@/util/encounterLoader'
+import { trackerSyncService } from '@/services/trackerSync'
 import { notify } from '@/util/notify.js'
 
 const props = withDefaults(defineProps<{
@@ -165,12 +169,13 @@ async function handleShareCodeImport() {
   errorMessage.value = ''
 
   try {
-    // Limpa a URL caso o usuário cole o link completo
+    // Limpa a URL caso o usuário cole o link completo (piloto, NPC ou encontro)
     let code = shareCodeInput.value.trim()
-    if (code.includes('/link/pilot/')) {
-      code = code.split('/link/pilot/')[1].split('/')[0]
+    const linkMatch = code.match(/\/link\/[^/]+\/([^/?#]+)/i)
+    if (linkMatch?.[1]) {
+      code = linkMatch[1]
     }
-    code = code.replace(/[^a-zA-Z0-9]/g, '')
+    code = code.replace(/[^a-zA-Z0-9]/g, '').toUpperCase()
 
     let jsonPayload: any = null
 
@@ -192,7 +197,7 @@ async function handleShareCodeImport() {
     if (!jsonPayload || jsonPayload.error) {
       throw new Error(
         jsonPayload?.error ||
-        'Não foi possível encontrar este ShareCode na nuvem do COMP/CON. Certifique-se de que o código está correto e sincronizado na nuvem, ou utilize a aba "JSON (Texto ou Arquivo)" ao lado.'
+        'Não foi possível encontrar este ShareCode na nuvem do COMP/CON. Certifique-se de que o código está correto e sincronizado na nuvem, ou utilize a aba "JSON" ao lado.'
       )
     }
 
@@ -225,6 +230,43 @@ async function processImportPayload(data: any) {
   // Se os dados vierem encapsulados no payload de nuvem
   const payload = data.data || data.payload || data
 
+  // 0. Tenta tratar como Encontro do COMP/CON (itemType === 'Encounter' ou combatants + sitrep/environment)
+  const isEncounterPayload =
+    String(payload?.itemType || '').toLowerCase() === 'encounter' ||
+    (Array.isArray(payload?.combatants) &&
+      (payload?.sitrep !== undefined || payload?.environment !== undefined))
+
+  if (isEncounterPayload) {
+    const result = await loadEncounterFromJsonOrSharecode(JSON.stringify(payload), {
+      navigate: false,
+    })
+
+    const encStore = EncounterStore()
+    if (
+      result.encounter &&
+      !encStore.Encounters.some((e: any) => e?.ID === result.encounter.ID)
+    ) {
+      await encStore.AddEncounter(result.encounter).catch(() => {})
+    }
+
+    trackerSyncService.publish(result.instance, null, true)
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('compcon-encounters-reloaded'))
+    }
+
+    emit('imported', { type: 'encounter', id: result.instance.ID })
+    close()
+    const combatantsCount = result.instance.Combatants?.length ?? 0
+    notify({
+      type: 'success',
+      text: `Encontro "${result.encounter.Name || 'Sem nome'}" importado com sucesso! (${combatantsCount} combatente(s))`,
+    })
+    if (props.redirect) {
+      router.push('/table-chat?tab=tracker')
+    }
+    return
+  }
+
   // 1. Tenta tratar como PilotSheet (Ficha exportada do Active Mode)
   if (payload.combatant && (payload.combatant.actor || payload.combatant.id)) {
     try {
@@ -252,7 +294,36 @@ async function processImportPayload(data: any) {
     }
   }
 
-  // 2. Tenta tratar como Piloto do COMP/CON
+  // 2. Tenta tratar como NPC / Unidade (antes de Piloto quando trouxer discriminador de NPC)
+  const isExplicitNpc =
+    Boolean(payload.npcType || payload.npcClass || payload.NpcClass || payload.class?.id) ||
+    (Array.isArray(payload.features) && !payload.callsign && !payload.mechs)
+
+  if (isExplicitNpc) {
+    try {
+      const npcType = String(payload.npcType || 'unit').toLowerCase()
+      const npc =
+        npcType === 'doodad'
+          ? Doodad.Deserialize(payload)
+          : npcType === 'eidolon'
+            ? Eidolon.Deserialize(payload)
+            : Unit.Deserialize(payload)
+      await NpcStore().AddNpc(npc)
+      const unitId = npc.ID || (npc as any).id
+
+      emit('imported', { type: 'npc', id: unitId })
+      close()
+      notify({ type: 'success', text: `NPC ${npc.Name || ''} importado com sucesso!` })
+      if (props.redirect) {
+        router.push('/active-mode/npcs')
+      }
+      return
+    } catch (e) {
+      console.log('Não é um NPC válido...', e)
+    }
+  }
+
+  // 3. Tenta tratar como Piloto do COMP/CON
   if (payload.callsign || payload.mechs || payload.ID || payload.id) {
     try {
       const pilot = Pilot.Deserialize(payload)
@@ -263,7 +334,7 @@ async function processImportPayload(data: any) {
       await PilotSheetStore().AddPilotSheet(pilot)
       const sheetId = PilotSheetStore().CurrentActiveID
       const pilotId = pilot.ID || (pilot as any).id
-      
+
       emit('imported', { type: 'pilot', id: pilotId, sheetId })
       close()
       notify({ type: 'success', text: `Ficha de ${pilot.Callsign || pilot.Name} importada com sucesso!` })
@@ -272,29 +343,10 @@ async function processImportPayload(data: any) {
       }
       return
     } catch (e) {
-      console.log('Não é um piloto válido, tentando como NPC...', e)
+      console.log('Não é um piloto válido...', e)
     }
   }
 
-  // 3. Tenta tratar como NPC / Unidade
-  if (payload.npcClass || payload.features || payload.NpcClass) {
-    try {
-      const unit = Unit.Deserialize(payload)
-      await NpcStore().AddNpc(unit)
-      const unitId = unit.ID || (unit as any).id
-      
-      emit('imported', { type: 'npc', id: unitId })
-      close()
-      notify({ type: 'success', text: `NPC ${unit.Name || ''} importado com sucesso!` })
-      if (props.redirect) {
-        router.push('/active-mode/npcs')
-      }
-      return
-    } catch (e) {
-      console.log('Não é um NPC válido...', e)
-    }
-  }
-
-  throw new Error('O JSON/ShareCode fornecido não contém uma Ficha de Piloto ou NPC válida do COMP/CON.')
+  throw new Error('O JSON/ShareCode fornecido não contém uma Ficha de Piloto, NPC ou Encontro válida do COMP/CON.')
 }
 </script>
