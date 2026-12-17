@@ -1,14 +1,13 @@
 import OBR from '@owlbear-rodeo/sdk'
 import { flushPendingSaves } from '@/io/persistenceFlush'
 import {
-  BAR_HEIGHT,
-  BAR_LEFT,
-  BAR_TOP,
-  BAR_WIDTH,
   OBR_POPOVER_ID,
-  OBR_SAFE_MARGIN,
   OBR_TOP_DEFAULT,
   clampSheetPosition,
+  defaultSheetPosition,
+  getSafeMargins,
+  isMobileViewport,
+  minimizedBarGeometry,
   pickViewportSize,
   sheetWindowHeight,
   sheetWindowWidth,
@@ -153,10 +152,11 @@ function readSavedPosition(): { left: number; top: number } | null {
     if (raw) {
       const parsed = JSON.parse(raw)
       if (parsed && typeof parsed.left === 'number' && typeof parsed.top === 'number') {
-        // Mesmos pisos de `windowManager.loadState`: os dois leem a MESMA chave.
+        // Sem piso fixo de desktop aqui: o reencaixe real nas margens desktop/mobile
+        // acontece em `clampSheetPosition` quando o viewport do Owlbear já foi lido.
         return {
-          left: Math.max(OBR_SAFE_MARGIN.LEFT, parsed.left),
-          top: Math.max(OBR_SAFE_MARGIN.TOP_RIGHT, parsed.top),
+          left: Math.max(0, parsed.left),
+          top: Math.max(0, parsed.top),
         }
       }
     }
@@ -200,25 +200,32 @@ async function viewportSize(): Promise<{ screenW: number; screenH: number }> {
 
 async function computeGeometry(): Promise<{ left: number; top: number; width: number; height: number }> {
   const { screenW, screenH } = await viewportSize()
+  const viewport = { width: screenW, height: screenH }
   const saved = readSavedPosition()
 
-  // Barra compacta: nasce no left seguro, não na lateral direita. Vale quando a
-  // janela é (re)criada já minimizada (iframe destruído pelo Owlbear, recarga da
-  // aba enquanto a ficha estava na barra).
+  // Barra compacta: nasce no left seguro (desktop ou mobile), não na lateral direita.
+  // Vale quando a janela é (re)criada já minimizada (iframe destruído pelo Owlbear,
+  // recarga da aba enquanto a ficha estava na barra).
   if (isSheetWindowMinimized()) {
-    return {
-      left: BAR_LEFT,
-      top: Math.max(BAR_TOP, saved?.top ?? OBR_TOP_DEFAULT),
-      width: BAR_WIDTH,
-      height: BAR_HEIGHT,
-    }
+    return minimizedBarGeometry(viewport, saved?.top)
+  }
+
+  const mobile = isMobileViewport(screenW, screenH)
+  const margins = getSafeMargins(viewport)
+  const width = sheetWindowWidth(screenW, screenH)
+
+  // No mobile, ignora coordenadas salvas (que podem vir de outra orientação ou do desktop)
+  // para a ficha sempre ocupar a área útil dentro das margens compactas sem estourar a tela.
+  if (mobile) {
+    const height = sheetWindowHeight(screenH, margins.topDefault, screenW)
+    const pos = defaultSheetPosition({ width, height }, viewport, margins.topDefault)
+    return { ...pos, width, height }
   }
 
   // Tamanho proporcional ao viewport real: largura pela fração de `obrLayout` e altura
   // ocupando o espaço livre entre o topo e a dock inferior.
-  const width = sheetWindowWidth(screenW)
   const top = saved?.top ?? OBR_TOP_DEFAULT
-  const height = sheetWindowHeight(screenH, top)
+  const height = sheetWindowHeight(screenH, top, screenW)
 
   if (saved) {
     // A posição salva foi gravada com a largura antiga (fixa): reencaixa nas margens
@@ -226,18 +233,14 @@ async function computeGeometry(): Promise<{ left: number; top: number; width: nu
     const clamped = clampSheetPosition(
       { left: saved.left, top: saved.top },
       { width, height },
-      { width: screenW, height: screenH }
+      viewport
     )
     return { ...clamped, width, height }
   }
 
   // Sem posição salva: encosta na lateral direita, respeitando as barras do OBR.
-  return {
-    left: Math.max(OBR_SAFE_MARGIN.LEFT, screenW - width - OBR_SAFE_MARGIN.RIGHT),
-    top: OBR_TOP_DEFAULT,
-    width,
-    height,
-  }
+  const pos = defaultSheetPosition({ width, height }, viewport, OBR_TOP_DEFAULT)
+  return { ...pos, width, height }
 }
 
 // ---------------------------------------------------------------------------

@@ -32,6 +32,57 @@ export const OBR_SAFE_MARGIN = {
   RIGHT: 70,
 } as const
 
+/**
+ * Breakpoint de largura (px) até o qual a geometria usa regras mobile.
+ * Cobre celulares em retrato/paisagem e tablets estreitos.
+ */
+export const MOBILE_VIEWPORT_BREAKPOINT = 768
+
+/**
+ * Altura máxima (px) em que um viewport em modo paisagem (ex.: celular deitado
+ * 844×390) também ativa as regras mobile para impedir estouro vertical.
+ */
+export const MOBILE_SHORT_HEIGHT_BREAKPOINT = 460
+
+/**
+ * Margens seguras compactas para o layout mobile do Owlbear Rodeo:
+ * - LEFT: sem barra lateral esquerda (8px)
+ * - RIGHT: barra vertical de ferramentas mobile fica na direita (~64px)
+ * - TOP: pílula superior (Home/Players/Layers/Extensões) e botão recolher
+ * - BOTTOM: barra inferior (Assets, Cenas, Busca)
+ */
+export const OBR_MOBILE_SAFE_MARGIN = {
+  LEFT: 8,
+  RIGHT: 64,
+  TOP: 56,
+  TOP_LANDSCAPE: 12,
+  BOTTOM: 68,
+  BOTTOM_LANDSCAPE: 56,
+} as const
+
+/** Largura mínima (preferencial) e teto da janela em telas mobile (px). */
+export const MOBILE_WINDOW_WIDTH_MIN = 260
+export const MOBILE_WINDOW_WIDTH_MAX = 480
+
+/** Dimensões padrão do popover `OBR.action` (Chat da Mesa em `manifest.json`). */
+export const ACTION_POPOVER_WIDTH = 380
+export const ACTION_POPOVER_HEIGHT = 580
+export const ACTION_POPOVER_MIN_WIDTH = 240
+export const ACTION_POPOVER_MIN_HEIGHT = 220
+
+/** Altura mínima (preferencial) e teto proporcional da janela em telas mobile. */
+export const MOBILE_WINDOW_HEIGHT_MIN = 220
+export const MOBILE_WINDOW_HEIGHT_VIEWPORT_RATIO = 0.88
+
+export interface ObrSafeMargins {
+  left: number
+  right: number
+  topLeft: number
+  topRight: number
+  bottom: number
+  topDefault: number
+}
+
 /** Topo usado quando a janela é criada sem posição salva (encostada na direita).
  * É mais folgado que `TOP_RIGHT` de propósito: a criação acontece com a interface
  * do Owlbear em estado inicial, quando a barra superior costuma estar expandida.
@@ -108,9 +159,68 @@ export function pickViewportSize(sources: {
   return { screenW: VIEWPORT_FALLBACK.width, screenH: VIEWPORT_FALLBACK.height }
 }
 
+/**
+ * Indica se a altura corresponde a uma tela muito baixa (ex.: celular em paisagem).
+ */
+export function isShortMobileHeight(viewportH?: number): boolean {
+  return (
+    viewportH !== undefined &&
+    Number.isFinite(viewportH) &&
+    viewportH > 0 &&
+    viewportH <= MOBILE_SHORT_HEIGHT_BREAKPOINT
+  )
+}
+
+/**
+ * Indica se o viewport real deve usar regras mobile de geometria da janela.
+ * Ativa em larguras até `MOBILE_VIEWPORT_BREAKPOINT` (768px) ou alturas curtas
+ * de celular em paisagem (`<= MOBILE_SHORT_HEIGHT_BREAKPOINT`).
+ */
+export function isMobileViewport(viewportW: number, viewportH?: number): boolean {
+  const narrowWidth =
+    Number.isFinite(viewportW) && viewportW > 0 && viewportW <= MOBILE_VIEWPORT_BREAKPOINT
+  return narrowWidth || isShortMobileHeight(viewportH)
+}
+
+/**
+ * Retorna as margens seguras adequadas ao viewport (desktop ou mobile retrato/paisagem).
+ */
+export function getSafeMargins(viewport: { width: number; height?: number }): ObrSafeMargins {
+  if (isMobileViewport(viewport.width, viewport.height)) {
+    const shortLandscape = isShortMobileHeight(viewport.height)
+    const top = shortLandscape ? OBR_MOBILE_SAFE_MARGIN.TOP_LANDSCAPE : OBR_MOBILE_SAFE_MARGIN.TOP
+    const bottom = shortLandscape
+      ? OBR_MOBILE_SAFE_MARGIN.BOTTOM_LANDSCAPE
+      : OBR_MOBILE_SAFE_MARGIN.BOTTOM
+    return {
+      left: OBR_MOBILE_SAFE_MARGIN.LEFT,
+      right: OBR_MOBILE_SAFE_MARGIN.RIGHT,
+      topLeft: top,
+      topRight: top,
+      bottom,
+      topDefault: top,
+    }
+  }
+
+  return {
+    left: OBR_SAFE_MARGIN.LEFT,
+    right: OBR_SAFE_MARGIN.RIGHT,
+    topLeft: OBR_SAFE_MARGIN.TOP_LEFT,
+    topRight: OBR_SAFE_MARGIN.TOP_RIGHT,
+    bottom: OBR_SAFE_MARGIN.BOTTOM,
+    topDefault: OBR_TOP_DEFAULT,
+  }
+}
+
 /** Largura da janela cheia para um viewport real (px). */
-export function sheetWindowWidth(viewportW: number): number {
+export function sheetWindowWidth(viewportW: number, viewportH?: number): number {
   if (!Number.isFinite(viewportW) || viewportW <= 0) return WINDOW_WIDTH_MIN
+  if (isMobileViewport(viewportW, viewportH)) {
+    const margins = getSafeMargins({ width: viewportW, height: viewportH })
+    const available = Math.max(1, viewportW - margins.left - margins.right)
+    const floor = Math.min(MOBILE_WINDOW_WIDTH_MIN, available)
+    return Math.round(clamp(available, floor, MOBILE_WINDOW_WIDTH_MAX))
+  }
   return Math.round(clamp(viewportW * WINDOW_WIDTH_RATIO, WINDOW_WIDTH_MIN, WINDOW_WIDTH_MAX))
 }
 
@@ -126,32 +236,107 @@ export function clampSheetPosition(
   size: { width: number; height: number },
   viewport: { width: number; height: number }
 ): { left: number; top: number } {
-  const minLeft = OBR_SAFE_MARGIN.LEFT
-  const maxLeft = Math.max(minLeft, viewport.width - size.width - OBR_SAFE_MARGIN.RIGHT)
+  const mobile = isMobileViewport(viewport.width, viewport.height)
+  const margins = getSafeMargins(viewport)
+
+  const minLeft = margins.left
+  const maxLeft = Math.max(minLeft, viewport.width - size.width - margins.right)
   const left = Math.max(minLeft, Math.min(pos.left, maxLeft))
 
-  // No lado esquerdo da tela vivem a barra de ferramentas e o logo/jogadores: ali o
-  // topo precisa começar abaixo deles.
-  const minTop = left < LEFT_SIDE_THRESHOLD ? OBR_SAFE_MARGIN.TOP_LEFT : OBR_SAFE_MARGIN.TOP_RIGHT
-  const maxTop = Math.max(minTop, viewport.height - size.height - OBR_SAFE_MARGIN.BOTTOM)
+  // No desktop, o lado esquerdo abriga a barra de ferramentas e o logo/jogadores:
+  // ali o topo precisa começar abaixo deles. No mobile, o topo seguro é uniforme.
+  const minTop = mobile
+    ? margins.topLeft
+    : left < LEFT_SIDE_THRESHOLD
+      ? margins.topLeft
+      : margins.topRight
+  const maxTop = Math.max(minTop, viewport.height - size.height - margins.bottom)
   const top = Math.max(minTop, Math.min(pos.top, maxTop))
 
   return { left: Math.round(left), top: Math.round(top) }
 }
 
 /**
- * Altura da janela cheia para um viewport real: ocupa o espaço livre entre `top` e a
- * dock inferior, sem passar de `WINDOW_HEIGHT_VIEWPORT_RATIO` do viewport.
+ * Posição padrão da janela cheia para um viewport real:
+ * - Em celulares estreitos, centraliza automaticamente com margens laterais simétricas.
+ * - Em tablets, paisagem larga e desktop, ancora na lateral direita.
  */
-export function sheetWindowHeight(viewportH: number, top: number = OBR_SAFE_MARGIN.TOP_RIGHT): number {
-  if (!Number.isFinite(viewportH) || viewportH <= 0) return WINDOW_HEIGHT_MIN
-  const free = viewportH - top - OBR_SAFE_MARGIN.BOTTOM
+export function defaultSheetPosition(
+  size: { width: number; height: number },
+  viewport: { width: number; height: number },
+  topDefault?: number
+): { left: number; top: number } {
+  const margins = getSafeMargins(viewport)
+  const rawLeft = Math.max(margins.left, viewport.width - size.width - margins.right)
+  const rawTop = topDefault ?? margins.topDefault
+  return clampSheetPosition({ left: rawLeft, top: rawTop }, size, viewport)
+}
+
+/**
+ * Altura da janela cheia para um viewport real: ocupa o espaço livre entre `top` e a
+ * dock inferior, sem passar do teto proporcional do viewport.
+ */
+export function sheetWindowHeight(
+  viewportH: number,
+  top?: number,
+  viewportW?: number
+): number {
+  const mobile =
+    (viewportW !== undefined && isMobileViewport(viewportW, viewportH)) ||
+    isShortMobileHeight(viewportH)
+
+  if (!Number.isFinite(viewportH) || viewportH <= 0) {
+    return mobile ? MOBILE_WINDOW_HEIGHT_MIN : WINDOW_HEIGHT_MIN
+  }
+
+  if (mobile) {
+    const margins = getSafeMargins({
+      width: viewportW ?? MOBILE_VIEWPORT_BREAKPOINT,
+      height: viewportH,
+    })
+    const effectiveTop = top ?? margins.topDefault
+    const free = Math.max(1, viewportH - effectiveTop - margins.bottom)
+    const cap = viewportH * MOBILE_WINDOW_HEIGHT_VIEWPORT_RATIO
+    const maxAllowed = Math.max(1, viewportH - effectiveTop - 8)
+    const target = Math.min(cap, free)
+    const floor = Math.min(MOBILE_WINDOW_HEIGHT_MIN, maxAllowed)
+    return Math.round(Math.min(maxAllowed, Math.max(floor, target)))
+  }
+
+  const effectiveTop = top ?? OBR_SAFE_MARGIN.TOP_RIGHT
+  const free = viewportH - effectiveTop - OBR_SAFE_MARGIN.BOTTOM
   const cap = viewportH * WINDOW_HEIGHT_VIEWPORT_RATIO
   return Math.round(Math.max(WINDOW_HEIGHT_MIN, Math.min(cap, free)))
 }
 
 /**
- * Barra compacta (janela minimizada): 100×48 no left seguro.
+ * Dimensões ideais para o popover nativo `OBR.action` (Chat da Mesa / `launcher.html`).
+ * No desktop mantém o padrão 380×580 do `manifest.json`; no mobile encolhe para
+ * caber entre a margem esquerda, a barra de ferramentas à direita e a dock inferior.
+ */
+export function actionPopoverSize(viewport: {
+  width: number
+  height: number
+}): { width: number; height: number } {
+  if (!isMobileViewport(viewport.width, viewport.height)) {
+    return { width: ACTION_POPOVER_WIDTH, height: ACTION_POPOVER_HEIGHT }
+  }
+
+  const margins = getSafeMargins(viewport)
+  const availableW = Math.max(1, viewport.width - margins.left - margins.right)
+  const availableH = Math.max(1, viewport.height - margins.topDefault - margins.bottom)
+
+  const widthFloor = Math.min(ACTION_POPOVER_MIN_WIDTH, availableW)
+  const heightFloor = Math.min(ACTION_POPOVER_MIN_HEIGHT, availableH)
+
+  return {
+    width: Math.round(clamp(availableW, widthFloor, ACTION_POPOVER_WIDTH)),
+    height: Math.round(clamp(availableH, heightFloor, ACTION_POPOVER_HEIGHT)),
+  }
+}
+
+/**
+ * Barra compacta (janela minimizada): 100×48 no left seguro (desktop).
  *
  * O LEFT é a razão de existir destas constantes. Como o SDK não permite mover um
  * popover vivo, o left especial só tem efeito quando o popover é **criado** já
@@ -162,6 +347,56 @@ export const BAR_WIDTH = 100
 export const BAR_HEIGHT = 48
 export const BAR_LEFT = 90
 export const BAR_TOP = 64
+
+/** Barra compacta (janela minimizada) em telas mobile. */
+export const MOBILE_BAR_WIDTH = 96
+export const MOBILE_BAR_HEIGHT = 44
+export const MOBILE_BAR_LEFT = 12
+export const MOBILE_BAR_TOP = 56
+export const MOBILE_BAR_TOP_LANDSCAPE = 12
+
+/**
+ * Geometria completa da barra minimizada adaptada ao viewport (desktop ou mobile),
+ * sempre clamped dentro da área visível.
+ */
+export function minimizedBarGeometry(
+  viewport: { width: number; height: number },
+  savedTop?: number
+): { left: number; top: number; width: number; height: number } {
+  if (isMobileViewport(viewport.width, viewport.height)) {
+    const shortLandscape = isShortMobileHeight(viewport.height)
+    const width = Math.min(
+      MOBILE_BAR_WIDTH,
+      Math.max(64, viewport.width - OBR_MOBILE_SAFE_MARGIN.LEFT * 2)
+    )
+    const height = MOBILE_BAR_HEIGHT
+    const minTop = shortLandscape ? MOBILE_BAR_TOP_LANDSCAPE : MOBILE_BAR_TOP
+    const bottomMargin = shortLandscape
+      ? OBR_MOBILE_SAFE_MARGIN.BOTTOM_LANDSCAPE
+      : OBR_MOBILE_SAFE_MARGIN.BOTTOM
+    const maxTop = Math.max(minTop, viewport.height - height - bottomMargin)
+    const rawTop = savedTop ?? minTop
+    const left = Math.min(
+      MOBILE_BAR_LEFT,
+      Math.max(0, viewport.width - width - OBR_MOBILE_SAFE_MARGIN.RIGHT)
+    )
+    return {
+      left: Math.round(left),
+      top: Math.round(clamp(rawTop, minTop, maxTop)),
+      width: Math.round(width),
+      height,
+    }
+  }
+
+  const maxTop = Math.max(BAR_TOP, viewport.height - BAR_HEIGHT - OBR_SAFE_MARGIN.BOTTOM)
+  const rawTop = Math.max(BAR_TOP, savedTop ?? OBR_TOP_DEFAULT)
+  return {
+    left: BAR_LEFT,
+    top: Math.round(Math.min(rawTop, maxTop)),
+    width: BAR_WIDTH,
+    height: BAR_HEIGHT,
+  }
+}
 
 /**
  * A partir de que `left` a janela é considerada "do lado esquerdo" da tela — onde

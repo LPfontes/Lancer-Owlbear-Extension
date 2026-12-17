@@ -16,6 +16,10 @@ import {
   OBR_SAFE_MARGIN,
   WINDOW_HEIGHT_MIN,
   clampSheetPosition,
+  defaultSheetPosition,
+  getSafeMargins,
+  isMobileViewport,
+  minimizedBarGeometry,
   pickViewportSize,
   sheetWindowHeight,
   sheetWindowWidth,
@@ -35,6 +39,10 @@ class WindowManager {
   public isMinimized = ref(false)
   public isCompact = ref(true)
   public isFloating = ref(false) // false = Modo Nativo OBR.action (renderizado atrás dos menus do Owlbear); true = Popover flutuante
+  public isMobile = ref(false)
+
+  private orientationBound = false
+  private orientationDebounceTimer: ReturnType<typeof setTimeout> | null = null
 
   /**
    * Altura da janela cheia desta sessão, quando algum controle de resize pediu um
@@ -82,8 +90,8 @@ class WindowManager {
             const parsed = JSON.parse(saved)
             if (parsed.left !== undefined && parsed.top !== undefined) {
               this.currentPosition.value = {
-                left: Math.max(OBR_SAFE_MARGIN.LEFT, parsed.left),
-                top: Math.max(OBR_SAFE_MARGIN.TOP_RIGHT, parsed.top),
+                left: Math.max(0, parsed.left),
+                top: Math.max(0, parsed.top),
               }
               this.hasPosition = true
             }
@@ -131,6 +139,7 @@ class WindowManager {
     // Aqui apenas aplicamos as dimensões salvas — nunca fechamos nem recriamos o iframe.
     if (isSheetWindowContext()) {
       this.isFloating.value = true
+      this.bindOrientationListener()
     }
 
     if (!this.isFloating.value) {
@@ -140,9 +149,55 @@ class WindowManager {
     }
   }
 
+  /**
+   * Reaplica as dimensões ao girar o celular/tablet (retrato ↔ paisagem).
+   * Usa `screen.orientation` / `orientationchange` em vez de `window.resize` para
+   * evitar loop com os próprios redimensionamentos do iframe do popover.
+   */
+  private bindOrientationListener() {
+    if (this.orientationBound || typeof window === 'undefined') return
+    this.orientationBound = true
+
+    const handleOrientationChange = () => {
+      if (this.orientationDebounceTimer) clearTimeout(this.orientationDebounceTimer)
+      this.orientationDebounceTimer = setTimeout(() => {
+        this.orientationDebounceTimer = null
+        if (!isSheetWindowHidden()) {
+          void this.applyHeight()
+        }
+      }, 150)
+    }
+
+    try {
+      if (window.screen?.orientation?.addEventListener) {
+        window.screen.orientation.addEventListener('change', handleOrientationChange)
+      } else {
+        window.addEventListener('orientationchange', handleOrientationChange)
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  /** Geometria da barra minimizada para o viewport informado (desktop ou mobile). */
+  private getMinimizedGeometry(screenW: number, screenH: number) {
+    const viewport = {
+      width: screenW > 0 ? screenW : this.viewport.width || 1280,
+      height: screenH > 0 ? screenH : this.viewport.height || 720,
+    }
+    const bar = minimizedBarGeometry(
+      viewport,
+      this.hasPosition ? this.currentPosition.value.top : undefined
+    )
+    this.minimizedWidth = bar.width
+    this.minimizedHeight = bar.height
+    this.minimizedLeft = bar.left
+    return bar
+  }
+
   /** Largura da janela cheia para o último viewport real lido. */
   public get currentWidth(): number {
-    return sheetWindowWidth(this.viewport.width)
+    return sheetWindowWidth(this.viewport.width, this.viewport.height || undefined)
   }
 
   /**
@@ -166,14 +221,20 @@ class WindowManager {
    * a janela ocupa o espaço livre entre o topo e a dock.
    */
   public heightFor(screenH: number): number {
-    if (this.sheetIsMinimized) return this.minimizedHeight
+    if (this.sheetIsMinimized) {
+      return this.getMinimizedGeometry(this.viewport.width, screenH).height
+    }
 
-    const top = this.currentPosition.value.top || OBR_SAFE_MARGIN.TOP_RIGHT
-    const fitsScreen = sheetWindowHeight(screenH, top)
+    const viewportW = this.viewport.width > 0 ? this.viewport.width : undefined
+    const mobile = viewportW !== undefined && isMobileViewport(viewportW, screenH)
+    const margins = getSafeMargins({ width: viewportW ?? 1280, height: screenH })
+    const top = mobile ? margins.topDefault : this.currentPosition.value.top || margins.topRight
+    const fitsScreen = sheetWindowHeight(screenH, top, viewportW)
     if (this.heightOverride === null) return fitsScreen
 
-    // Ajuste manual de resize: nunca maior que o espaço real da tela.
-    return Math.min(Math.max(this.heightOverride, WINDOW_HEIGHT_MIN), fitsScreen)
+    // Ajuste manual de resize: nunca maior que o espaço real da tela nem abaixo do piso seguro.
+    const floor = Math.min(WINDOW_HEIGHT_MIN, fitsScreen)
+    return Math.min(Math.max(this.heightOverride, floor), fitsScreen)
   }
 
   /**
@@ -251,25 +312,29 @@ class WindowManager {
     this.isFloating.value = true
 
     const { screenW, screenH } = await this.getScreenDimensionsAsync()
+    const mobile = isMobileViewport(screenW, screenH)
     const minimized = this.sheetIsMinimized
-    const width = minimized ? this.minimizedWidth : this.currentWidth
-    const height = this.heightFor(screenH)
-    // Sem posição conhecida (primeira abertura), ancora na direita do viewport REAL em
-    // vez de partir de um `left` fixo.
+    const barGeom = this.getMinimizedGeometry(screenW, screenH)
+    const width = minimized ? barGeom.width : this.currentWidth
+    const height = minimized ? barGeom.height : this.heightFor(screenH)
+    // No mobile, sem `targetPos` explícito, sempre usa o encaixe padrão do viewport
+    // para não herdar coordenadas de outra orientação ou do desktop.
     const rawPos =
       targetPos ??
-      (this.hasPosition ? this.currentPosition.value : this.anchoredPosition(screenW, width))
+      (!mobile && this.hasPosition
+        ? this.currentPosition.value
+        : this.anchoredPosition(screenW, width, screenH, height))
     const url = this.getTargetUrl(true)
 
-    // A barra minimizada mora no left especial. Como o SDK não permite mover um
-    // popover vivo, isto só tem efeito quando o popover é (re)criado enquanto ela
-    // está no ar (mesmo caminho de `mainWindow.computeGeometry`).
-    const anchor = minimized ? { left: this.minimizedLeft, top: rawPos.top } : rawPos
+    // A barra minimizada mora no left especial (desktop ou mobile). Como o SDK não
+    // permite mover um popover vivo, isto só tem efeito quando o popover é (re)criado
+    // enquanto ela está no ar (mesmo caminho de `mainWindow.computeGeometry`).
+    const anchor = minimized ? { left: barGeom.left, top: barGeom.top } : rawPos
 
     const clampedPos = this.clampPosition(anchor, width, height, screenW, screenH)
-    // Minimizado, `currentPosition` guarda a posição da janela CHEIA: sobrescrevê-la
-    // com a âncora da barra faria a janela expandida nascer na esquerda depois.
-    if (!minimized) {
+    // Minimizado ou mobile automático, preservamos `currentPosition` de desktop salva:
+    // sobrescrevê-la faria a janela expandida voltar deslocada depois.
+    if (!minimized && (!mobile || targetPos)) {
       this.currentPosition.value = clampedPos
       this.hasPosition = true
       this.saveState()
@@ -498,9 +563,10 @@ class WindowManager {
 
     const minimized = this.isMinimized.value
     // O tamanho sai do viewport real: minimizar/restaurar também acompanha a tela.
-    const { screenH } = await this.getScreenDimensionsAsync()
-    const height = minimized ? this.minimizedHeight : this.heightFor(screenH)
-    const width = minimized ? this.minimizedWidth : this.currentWidth
+    const { screenW, screenH } = await this.getScreenDimensionsAsync()
+    const barGeom = this.getMinimizedGeometry(screenW, screenH)
+    const height = minimized ? barGeom.height : this.heightFor(screenH)
+    const width = minimized ? barGeom.width : this.currentWidth
 
     if (OBR.isAvailable) {
       const ready = await this.ensureReady()
@@ -561,6 +627,7 @@ class WindowManager {
   public async getScreenDimensionsAsync(): Promise<{ screenW: number; screenH: number }> {
     const size = await this.readViewportSize()
     this.viewport = { width: size.screenW, height: size.screenH }
+    this.isMobile.value = isMobileViewport(size.screenW, size.screenH)
     return size
   }
 
@@ -592,19 +659,25 @@ class WindowManager {
     return pickViewportSize(sources)
   }
 
-  /** Posição padrão para a primeira abertura: encostada na direita do viewport real. */
-  private anchoredPosition(screenW: number, width: number): WindowPosition {
-    return {
-      left: Math.max(OBR_SAFE_MARGIN.LEFT, screenW - width - OBR_SAFE_MARGIN.RIGHT),
-      top: OBR_SAFE_MARGIN.TOP_RIGHT,
-    }
+  /** Posição padrão para a primeira abertura: adaptada ao viewport real (desktop ou mobile). */
+  private anchoredPosition(
+    screenW: number,
+    width: number,
+    screenH = this.viewport.height || 720,
+    height = this.heightFor(screenH)
+  ): WindowPosition {
+    const margins = getSafeMargins({ width: screenW, height: screenH })
+    return defaultSheetPosition(
+      { width, height },
+      { width: screenW, height: screenH },
+      margins.topRight
+    )
   }
 
   /**
-   * Alinha a janela no extremo direito da tela respeitando a margem segura do Owlbear Rodeo.
-   * Padrões: `OBR_SAFE_MARGIN.RIGHT` da borda direita e `OBR_SAFE_MARGIN.TOP_RIGHT` no topo.
+   * Alinha a janela no extremo direito da tela respeitando as margens seguras (desktop ou mobile).
    */
-  public async alignRight(marginRight = OBR_SAFE_MARGIN.RIGHT, topMargin = OBR_SAFE_MARGIN.TOP_RIGHT) {
+  public async alignRight(marginRight?: number, topMargin?: number) {
     if (
       typeof window !== 'undefined' &&
       window.location.hash.includes('/table-chat')
@@ -612,12 +685,17 @@ class WindowManager {
       return
     }
     const { screenW, screenH } = await this.getScreenDimensionsAsync()
+    const margins = getSafeMargins({ width: screenW, height: screenH })
+    const effectiveRight = marginRight ?? margins.right
+    const effectiveTop = topMargin ?? margins.topRight
 
-    const w = this.isMinimized.value ? this.minimizedWidth : this.currentWidth
-    const rawLeft = Math.max(OBR_SAFE_MARGIN.LEFT, screenW - w - marginRight)
-    const rawTop = Math.max(OBR_SAFE_MARGIN.TOP_RIGHT, topMargin)
+    const barGeom = this.getMinimizedGeometry(screenW, screenH)
+    const w = this.isMinimized.value ? barGeom.width : this.currentWidth
+    const h = this.isMinimized.value ? barGeom.height : this.heightFor(screenH)
+    const rawLeft = Math.max(margins.left, screenW - w - effectiveRight)
+    const rawTop = Math.max(margins.topRight, effectiveTop)
 
-    const clamped = this.clampPosition({ left: rawLeft, top: rawTop }, w, this.heightFor(screenH), screenW, screenH)
+    const clamped = this.clampPosition({ left: rawLeft, top: rawTop }, w, h, screenW, screenH)
 
     console.log('[WindowManager] alignRight Calculado (com margem segura Owlbear Rodeo):', clamped)
 
@@ -638,8 +716,10 @@ class WindowManager {
     const rawLeft = Math.round(screenW * leftPercent)
     const rawTop = Math.round(screenH * topPercent)
 
-    const w = this.isMinimized.value ? this.minimizedWidth : this.currentWidth
-    const clamped = this.clampPosition({ left: rawLeft, top: rawTop }, w, this.heightFor(screenH), screenW, screenH)
+    const barGeom = this.getMinimizedGeometry(screenW, screenH)
+    const w = this.isMinimized.value ? barGeom.width : this.currentWidth
+    const h = this.isMinimized.value ? barGeom.height : this.heightFor(screenH)
+    const clamped = this.clampPosition({ left: rawLeft, top: rawTop }, w, h, screenW, screenH)
 
     console.log('[WindowManager] setPercentagePosition Calculado:', clamped)
 
@@ -659,33 +739,35 @@ class WindowManager {
       return
     }
     const { screenW, screenH } = await this.getScreenDimensionsAsync()
+    const margins = getSafeMargins({ width: screenW, height: screenH })
 
-    const w = this.isMinimized.value ? this.minimizedWidth : this.currentWidth
-    const h = this.heightFor(screenH)
+    const barGeom = this.getMinimizedGeometry(screenW, screenH)
+    const w = this.isMinimized.value ? barGeom.width : this.currentWidth
+    const h = this.isMinimized.value ? barGeom.height : this.heightFor(screenH)
 
-    let left: number = OBR_SAFE_MARGIN.LEFT
-    let top: number = OBR_SAFE_MARGIN.TOP_RIGHT
+    let left: number = margins.left
+    let top: number = margins.topRight
 
     switch (corner) {
       case 'top-left':
-        left = OBR_SAFE_MARGIN.LEFT // não sobrepõe a barra de ferramentas
-        top = OBR_SAFE_MARGIN.TOP_LEFT // não sobrepõe o logo e os players
+        left = margins.left // não sobrepõe a barra de ferramentas
+        top = margins.topLeft // não sobrepõe o logo e os players
         break
       case 'top-right':
-        left = Math.max(OBR_SAFE_MARGIN.LEFT, screenW - w - OBR_SAFE_MARGIN.RIGHT)
-        top = OBR_SAFE_MARGIN.TOP_RIGHT // margem limpa no topo
+        left = Math.max(margins.left, screenW - w - margins.right)
+        top = margins.topRight // margem limpa no topo
         break
       case 'bottom-left':
-        left = OBR_SAFE_MARGIN.LEFT // barra de ferramentas
-        top = Math.max(OBR_SAFE_MARGIN.TOP_LEFT, screenH - h - OBR_SAFE_MARGIN.BOTTOM) // não sobrepõe a dock
+        left = margins.left // barra de ferramentas
+        top = Math.max(margins.topLeft, screenH - h - margins.bottom) // não sobrepõe a dock
         break
       case 'bottom-right':
-        left = Math.max(OBR_SAFE_MARGIN.LEFT, screenW - w - OBR_SAFE_MARGIN.RIGHT)
-        top = Math.max(OBR_SAFE_MARGIN.TOP_RIGHT, screenH - h - OBR_SAFE_MARGIN.BOTTOM) // não sobrepõe extras/grid
+        left = Math.max(margins.left, screenW - w - margins.right)
+        top = Math.max(margins.topRight, screenH - h - margins.bottom) // não sobrepõe extras/grid
         break
       case 'center':
-        left = Math.max(OBR_SAFE_MARGIN.LEFT, Math.floor((screenW - w) / 2))
-        top = Math.max(OBR_SAFE_MARGIN.TOP_LEFT, Math.floor((screenH - h - OBR_SAFE_MARGIN.BOTTOM) / 2))
+        left = Math.max(margins.left, Math.floor((screenW - w) / 2))
+        top = Math.max(margins.topLeft, Math.floor((screenH - h - margins.bottom) / 2))
         break
     }
 

@@ -3,6 +3,7 @@ import OBR from '@owlbear-rodeo/sdk'
 import localforage from 'localforage'
 import type { TableActionItem } from '@/types/table-actions'
 import { openMainWindow } from '@/services/mainWindow'
+import { actionPopoverSize, pickViewportSize } from '@/services/obrLayout'
 import { parseChatCommand } from '@/services/chatCommands'
 import {
   TableChatTransport,
@@ -361,11 +362,39 @@ function bindUi(): void {
   })
 }
 
+async function syncActionPopoverSize(): Promise<void> {
+  if (!OBR.isAvailable) return
+  try {
+    const [obrW, obrH] = await Promise.all([
+      OBR.viewport.getWidth().catch(() => 0),
+      OBR.viewport.getHeight().catch(() => 0),
+    ])
+    const { screenW, screenH } = pickViewportSize({
+      obr: { width: obrW, height: obrH },
+      screen:
+        typeof window !== 'undefined'
+          ? {
+              width: window.screen?.availWidth || window.screen?.width,
+              height: window.screen?.availHeight || window.screen?.height,
+            }
+          : undefined,
+    })
+    const { width, height } = actionPopoverSize({ width: screenW, height: screenH })
+    await Promise.all([
+      OBR.action.setWidth(width).catch(() => {}),
+      OBR.action.setHeight(height).catch(() => {}),
+    ])
+  } catch {
+    // ignore
+  }
+}
+
 async function bootstrap(): Promise<void> {
   bindUi()
 
   const initHub = async () => {
     if (OBR.isAvailable) {
+      void syncActionPopoverSize()
       playerRole = (await OBR.player.getRole().catch(() => 'PLAYER')) as 'GM' | 'PLAYER'
       playerName = (await OBR.player.getName().catch(() => '')) || (playerRole === 'GM' ? 'Mestre' : 'Piloto')
       playerId = OBR.player.id || ''
@@ -382,8 +411,24 @@ async function bootstrap(): Promise<void> {
       OBR.action.onOpenChange((isOpen) => {
         if (isOpen) {
           void setObrActionUnreadBadge(0)
+          void syncActionPopoverSize()
         }
       })
+
+      const onOrientationChange = () => {
+        setTimeout(() => {
+          void syncActionPopoverSize()
+        }, 150)
+      }
+      try {
+        if (window.screen?.orientation?.addEventListener) {
+          window.screen.orientation.addEventListener('change', onOrientationChange)
+        } else {
+          window.addEventListener('orientationchange', onOrientationChange)
+        }
+      } catch {
+        // ignore
+      }
     } else if (identityEl) {
       identityEl.textContent = 'Modo Local (sem Owlbear)'
     }
